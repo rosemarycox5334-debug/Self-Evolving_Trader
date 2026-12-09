@@ -14,12 +14,18 @@ import pandas as pd
 from . import config as C, data as D, llm
 
 
+def _safe_cycle(cycle: str) -> str:
+    """保险：周期名只允许五类之一，否则归到震荡区间。
+    防止意外的路径分隔符建出嵌套目录。"""
+    return cycle if cycle in C.CYCLES else "震荡区间"
+
+
 def _card_file(cycle: str) -> Path:
-    return C.CARDS_DIR / f"{cycle}.jsonl"
+    return C.CARDS_DIR / f"{_safe_cycle(cycle)}.jsonl"
 
 
 def _archive_file(cycle: str) -> Path:
-    return C.COMPRESSED_OUT_DIR / f"{cycle}.jsonl"
+    return C.COMPRESSED_OUT_DIR / f"{_safe_cycle(cycle)}.jsonl"
 
 
 def _bars_text(df: pd.DataFrame) -> str:
