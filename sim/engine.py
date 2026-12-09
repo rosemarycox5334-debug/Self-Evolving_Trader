@@ -298,7 +298,13 @@ def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
         ctx = df.iloc[max(0, j - C.CONTEXT_BARS + 1):j + 1].reset_index(drop=True)
         dec = decider.decide(ctx, state)
         _apply_decision(dec, state)
-        ep.steps.append(_snap(j, bar, state, dec))
+        trace = getattr(decider, "last_trace", None)
+        ep.steps.append(_snap(j, bar, state, dec,
+                              extra={"zone": {"upper": plan.upper, "lower": plan.lower,
+                                              "upper_band": list(upper_band),
+                                              "lower_band": list(lower_band)},
+                                     "trace": trace}))
+        continue
 
     # 走满 MAX_BARS 还没出场
     if state.position is not None:

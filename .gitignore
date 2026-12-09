@@ -14,3 +14,6 @@ knowledge/cards/*.jsonl
 # 保留目录占位
 !episodes/.gitkeep
 !knowledge/cards/.gitkeep
+
+# 回放器里临时复制的局数据（运行产物）
+viz/ep_*.json

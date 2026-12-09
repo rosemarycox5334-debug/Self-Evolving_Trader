@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<title>Self-Evolving_Trader 回放</title>
+<style>
+  :root{--bg:#0f1115;--panel:#171a21;--line:#262b36;--txt:#d6dae2;--mut:#8b93a3;
+        --up:#26a69a;--dn:#ef5350;--ema:#f0b429;--res:#ef5350;--sup:#26a69a;
+        --entry:#4a90d9;--sl:#ef5350;--tp:#26a69a;--acc:#6c8cff;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font:13px/1.5 "Segoe UI",system-ui,sans-serif}
+  header{padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);
+         display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+  header h1{font-size:15px;margin:0;font-weight:600}
+  .meta{color:var(--mut);font-size:12px}
+  button,input[type=file]::file-selector-button{background:#222733;color:var(--txt);
+    border:1px solid var(--line);border-radius:6px;padding:5px 12px;cursor:pointer;font-size:13px}
+  button:hover{background:#2b313f}
+  button:disabled{opacity:.4;cursor:default}
+  .wrap{display:flex;height:calc(100vh - 52px)}
+  .left{flex:1;display:flex;flex-direction:column;min-width:0}
+  .right{width:420px;border-left:1px solid var(--line);background:var(--panel);
+         overflow-y:auto;padding:12px}
+  .chartbox{flex:1;position:relative;border-bottom:1px solid var(--line);min-height:120px}
+  .chartbox .label{position:absolute;top:6px;left:10px;color:var(--mut);font-size:12px;z-index:2}
+  canvas{display:block;width:100%;height:100%}
+  .controls{padding:8px 16px;background:var(--panel);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .controls input[type=range]{flex:1;min-width:120px}
+  .step-badge{padding:2px 8px;border-radius:4px;background:#222733;color:var(--mut)}
+  .card-sec h3{font-size:13px;margin:12px 0 6px;color:var(--acc)}
+  .kv{display:flex;gap:8px;margin:3px 0}
+  .kv b{color:var(--mut);font-weight:500;min-width:62px}
+  .act{font-weight:700}
+  .act.buy{color:var(--sup)} .act.sell{color:var(--dn)} .act.hold{color:var(--mut)}
+  .reason{background:#1c2029;border:1px solid var(--line);border-radius:6px;padding:8px;margin:6px 0;white-space:pre-wrap}
+  details{margin:8px 0;border:1px solid var(--line);border-radius:6px}
+  summary{padding:6px 10px;cursor:pointer;color:var(--acc);user-select:none}
+  pre{margin:0;padding:10px;background:#0b0d11;max-height:360px;overflow:auto;
+      white-space:pre-wrap;word-break:break-all;font:11px/1.45 ui-monospace,Consolas,monospace;color:#b7c0d0}
+  .legend{display:flex;gap:14px;font-size:11px;color:var(--mut);padding:4px 16px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:10px;height:3px;vertical-align:middle;margin-right:4px}
+  .pill{padding:1px 7px;border-radius:10px;font-size:11px}
+  .win{background:#143b33;color:var(--up)} .loss{background:#3b1a1a;color:var(--dn)}
+  .drop{color:var(--mut);padding:20px;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>Self-Evolving_Trader 回放</h1>
+  <input type="file" id="file" accept=".json">
+  <span class="meta" id="metaInfo">选择一个 episodes/ep_XXXX.json</span>
+</header>
+
+<div class="wrap">
+  <div class="left">
+    <div class="chartbox"><span class="label" id="h1label">H1 大周期</span><canvas id="h1c"></canvas></div>
+    <div class="chartbox"><span class="label" id="m15label">M15 当前周期</span><canvas id="m15c"></canvas></div>
+    <div class="legend">
+      <span><i style="background:var(--ema)"></i>EMA20</span>
+      <span><i style="background:var(--res)"></i>阻力(upper)</span>
+      <span><i style="background:var(--sup)"></i>支撑(lower)</span>
+      <span><i style="background:var(--entry)"></i>入场</span>
+      <span><i style="background:var(--sl)"></i>止损</span>
+      <span><i style="background:var(--tp)"></i>止盈</span>
+    </div>
+    <div class="controls">
+      <button id="prev">◀ 上一步</button>
+      <button id="play">▶ 播放</button>
+      <button id="next">下一步 ▶</button>
+      <input type="range" id="slider" min="0" max="0" value="0">
+      <span class="step-badge" id="stepBadge">0 / 0</span>
+    </div>
+  </div>
+  <div class="right" id="panel">
+    <div class="drop">加载一局后，这里显示每一步：AI 的决策、理由，以及发送给 AI 的全部内容（含经验卡）。</div>
+  </div>
+</div>
+
+<script>
+let EP=null, STEPS=[], cur=0, playing=null;
+const $=id=>document.getElementById(id);
+
+$('file').addEventListener('change',e=>{
+  const f=e.target.files[0]; if(!f)return;
+  const r=new FileReader();
+  r.onload=()=>{ try{ load(JSON.parse(r.result)); }catch(err){ alert('JSON解析失败: '+err); } };
+  r.readAsText(f);
+});
+
+function load(ep){
+  EP=ep;
+  // 只保留"决策步"和事件步用于回放时间轴（按 bar_index 顺序）
+  STEPS=ep.steps.filter(s=>('decision' in s)||('event' in s));
+  cur=0;
+  $('slider').max=STEPS.length-1; $('slider').value=0;
+  const R=ep.result_R==null?'—':ep.result_R.toFixed(3);
+  $('metaInfo').textContent=`${ep.episode_id} · 周期:${ep.cycle} · 结局:${ep.outcome} · R=${R} · 上${ep.upper} 下${ep.lower}`;
+  render();
+}
+
+function curBarIndex(){
+  // 当前步对应的 M15 bar_index（事件步用其 bar_index 或起点）
+  const s=STEPS[cur];
+  if(s && 'bar_index' in s) return s.bar_index;
+  return EP.meta.chart.start_index;
+}
+
+function render(){ drawCharts(); drawPanel(); 
+  $('stepBadge').textContent=`${cur+1} / ${STEPS.length}`;
+  $('slider').value=cur;
+}
+
+// ---------- 画图 ----------
+function fit(cv){ const d=window.devicePixelRatio||1; const r=cv.getBoundingClientRect();
+  cv.width=r.width*d; cv.height=r.height*d; const x=cv.getContext('2d'); x.setTransform(d,0,0,d,0,0);
+  return {x,W:r.width,H:r.height}; }
+
+function candles(ctx, bars, zone, marks, visHi){
+  const {x,W,H}=ctx; x.clearRect(0,0,W,H);
+  if(!bars||!bars.length){return;}
+  const vis=bars.filter((b,i)=> visHi==null? true : b.i==null? true : b.i<=visHi);
+  const show=vis.length?vis:bars;
+  let lo=Infinity,hi=-Infinity;
+  show.forEach(b=>{ if(b.l<lo)lo=b.l; if(b.h>hi)hi=b.h;
+                    if(b.ema20!=null){lo=Math.min(lo,b.ema20);hi=Math.max(hi,b.ema20);} });
+  if(zone){ [zone.upper,zone.lower].forEach(v=>{if(v!=null){lo=Math.min(lo,v);hi=Math.max(hi,v);}}); }
+  if(marks) marks.forEach(m=>{lo=Math.min(lo,m.p);hi=Math.max(hi,m.p);});
+  const pad=(hi-lo)*0.08||1; lo-=pad; hi+=pad;
+  const PL=6,PR=56,PT=18,PB=8;
+  const X=i=>PL+(W-PL-PR)*(i/(show.length-1||1));
+  const Y=p=>PT+(H-PT-PB)*(1-(p-lo)/(hi-lo));
+  // 价格轴
+  x.fillStyle='#8b93a3'; x.font='10px monospace'; x.textAlign='left';
+  for(let g=0;g<=4;g++){const p=lo+(hi-lo)*g/4; const yy=Y(p);
+    x.strokeStyle='#1d222c'; x.beginPath();x.moveTo(PL,yy);x.lineTo(W-PR,yy);x.stroke();
+    x.fillText(p.toFixed(2),W-PR+3,yy+3);}
+  // 支撑阻力带
+  if(zone){
+    const band=(b,col)=>{ if(!b)return; x.fillStyle=col; x.globalAlpha=.10;
+      x.fillRect(PL,Y(b[1]),W-PL-PR,Y(b[0])-Y(b[1])); x.globalAlpha=1; };
+    band(zone.upper_band,'#ef5350'); band(zone.lower_band,'#26a69a');
+    const hline=(p,col)=>{ if(p==null)return; x.strokeStyle=col; x.setLineDash([4,3]);
+      x.beginPath();x.moveTo(PL,Y(p));x.lineTo(W-PR,Y(p));x.stroke(); x.setLineDash([]); };
+    hline(zone.upper,'#ef5350'); hline(zone.lower,'#26a69a');
+  }
+  // K线
+  const cw=Math.max(1.5,(W-PL-PR)/show.length*0.62);
+  show.forEach((b,i)=>{ const xc=X(i); const up=b.c>=b.o; const col=up?'#26a69a':'#ef5350';
+    x.strokeStyle=col; x.beginPath();x.moveTo(xc,Y(b.h));x.lineTo(xc,Y(b.l));x.stroke();
+    x.fillStyle=col; const y1=Y(b.o),y2=Y(b.c); x.fillRect(xc-cw/2,Math.min(y1,y2),cw,Math.max(1,Math.abs(y1-y2)));
+  });
+  // EMA20
+  x.strokeStyle='#f0b429'; x.lineWidth=1.2; x.beginPath(); let started=false;
+  show.forEach((b,i)=>{ if(b.ema20==null)return; const xc=X(i),yc=Y(b.ema20);
+    if(!started){x.moveTo(xc,yc);started=true;}else x.lineTo(xc,yc); }); x.stroke(); x.lineWidth=1;
+  // 入场/止损/止盈标记（横线）
+  if(marks) marks.forEach(m=>{ x.strokeStyle=m.col; x.setLineDash([2,2]);
+    x.beginPath();x.moveTo(PL,Y(m.p));x.lineTo(W-PR,Y(m.p));x.stroke();x.setLineDash([]);
+    x.fillStyle=m.col; x.textAlign='left'; x.fillText(m.tag,PL+2,Y(m.p)-2); });
+}
+
+function drawCharts(){
+  const ch=EP.meta.chart; const bi=curBarIndex();
+  const s=STEPS[cur]; const zone=s&&s.extra&&s.extra.zone?s.extra.zone:
+      {upper:EP.upper,lower:EP.lower};
+  // 当前持仓/挂单的三价做标记
+  let marks=[];
+  if(s&&s.position){const p=s.position;
+    marks=[{p:p.entry,col:'#4a90d9',tag:'入场'},{p:p.sl,col:'#ef5350',tag:'止损'},
+           {p:p.tp1,col:'#26a69a',tag:'tp1'},{p:p.tp2,col:'#26a69a',tag:'tp2'}];}
+  else if(s&&s.pending){const p=s.pending;
+    marks=[{p:p.entry,col:'#4a90d9',tag:'挂单'},{p:p.sl,col:'#ef5350',tag:'止损'},
+           {p:p.tp1,col:'#26a69a',tag:'tp1'}];}
+  candles(fit($('m15c')), ch.m15, zone, marks, bi);
+  // H1 按时间裁到当前 M15 时间
+  const curT=(s&&'bar_index'in s)? barTime(bi)+900 : null;
+  const h1vis=curT? ch.h1.filter(b=>b.t+3600<=curT): ch.h1;
+  candles(fit($('h1c')), h1vis.map((b,i)=>({...b,i})), null, null, null);
+  $('m15label').textContent=`M15 当前周期 · bar ${bi} · 周期 ${zone.cycle||EP.cycle}`;
+  $('h1label').textContent=`H1 大周期（已收盘 ${h1vis.length} 根）`;
+}
+function barTime(bi){ const b=EP.meta.chart.m15.find(x=>x.i===bi); return b?b.t:0; }
+
+// ---------- 右侧面板 ----------
+function drawPanel(){
+  const s=STEPS[cur]; const p=$('panel');
+  if('event' in s){
+    p.innerHTML=`<div class="card-sec"><h3>事件：${s.event}</h3>`+
+      (s.upper?`<div class="kv"><b>上/下价</b> ${s.upper} / ${s.lower}</div>`:'')+
+      (s.cycle?`<div class="kv"><b>周期</b> ${s.cycle}</div>`:'')+
+      (s.reason?`<div class="reason">${esc(s.reason)}</div>`:'')+`</div>`;
+    return;
+  }
+  const d=s.decision||{}; const tr=s.extra&&s.extra.trace;
+  const actCls=d.side==='buy'?'buy':d.side==='sell'?'sell':'hold';
+  let html=`<div class="card-sec"><h3>第 ${cur+1} 步 · bar ${s.bar_index}</h3>`;
+  html+=`<div class="kv"><b>动作</b> <span class="act ${actCls}">${d.action||''} ${d.side||''}</span></div>`;
+  if(d.entry)html+=`<div class="kv"><b>入场</b> ${d.entry}</div>`;
+  if(d.sl)html+=`<div class="kv"><b>止损</b> ${d.sl}</div>`;
+  if(d.tp1)html+=`<div class="kv"><b>tp1/tp2</b> ${d.tp1} / ${d.tp2}</div>`;
+  if(d.cycle)html+=`<div class="kv"><b>周期</b> ${d.cycle}</div>`;
+  const ex=s.extra||{};
+  if(ex.filled_at)html+=`<div class="kv"><b>成交价</b> ${ex.filled_at}</div>`;
+  if(ex.exit!=null)html+=`<div class="kv"><b>出场</b> ${ex.exit} (${ex.outcome})</div>`;
+  if(d.reason)html+=`<div class="reason">${esc(d.reason)}</div>`;
+  html+='</div>';
+  if(tr){
+    if(tr.cards_text)html+=detail('发给AI的经验卡',tr.cards_text);
+    html+=detail('发给AI的完整内容(user)',tr.user);
+    html+=detail('system(人设+全部seed资料)',tr.system);
+    html+=detail('AI原始输出',tr.raw_output||'(空)');
+  }
+  p.innerHTML=html;
+}
+function detail(title,body){return `<details><summary>${title}（${body.length}字）</summary><pre>${esc(body)}</pre></details>`;}
+function esc(s){return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+
+// ---------- 控制 ----------
+$('prev').onclick=()=>{if(cur>0){cur--;render();}};
+$('next').onclick=()=>{if(cur<STEPS.length-1){cur++;render();}};
+$('slider').oninput=e=>{cur=+e.target.value;render();};
+$('play').onclick=()=>{ if(playing){clearInterval(playing);playing=null;$('play').textContent='▶ 播放';return;}
+  $('play').textContent='⏸ 暂停';
+  playing=setInterval(()=>{ if(cur<STEPS.length-1){cur++;render();}else{clearInterval(playing);playing=null;$('play').textContent='▶ 播放';} },700); };
+window.addEventListener('resize',()=>{if(EP)drawCharts();});
+
+// 若通过 http 服务打开，自动尝试加载同目录的 ep 文件（?ep=ep_0008.json）
+(function(){
+  const q=new URLSearchParams(location.search);
+  const name=q.get('ep')|| (location.protocol.startsWith('http')?'ep_0008.json':null);
+  if(name){ fetch(name).then(r=>r.ok?r.json():null).then(j=>{if(j)load(j);}).catch(()=>{}); }
+})();
+</script>
+</body>
+</html>

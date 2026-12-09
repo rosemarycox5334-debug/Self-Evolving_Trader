@@ -19,6 +19,7 @@ class AIDecider:
         self.temp = temperature
         self.usage = {"prompt": 0, "completion": 0, "calls": 0}
         self.last_cycle = "震荡区间"   # 上一根模型报告的周期，用于选 seed/卡
+        self.last_trace = None          # 最近一次调用的回放数据(prompt/卡/原始输出)
 
     def _acc(self, usage):
         self.usage["prompt"] += usage.get("prompt_tokens", 0)
@@ -28,15 +29,19 @@ class AIDecider:
     def plan(self, warmup: pd.DataFrame) -> ZonePlan:
         system, user = P.build_plan_prompt(warmup)
         d = None
+        raw = ""
         for attempt in range(2):  # 偶发空输出 -> 重试一次
             txt, usage = llm.chat(system, user, max_tokens=self.mtp,
                                   temperature=self.temp)
             self._acc(usage)
+            raw = txt
             try:
                 d = llm.extract_json(txt)
                 break
             except ValueError:
                 continue
+        self.last_trace = {"phase": "plan", "system": system, "user": user,
+                           "cards_text": "", "raw_output": raw}
         if d is None:
             # 兜底：用 warmup 高低点，周期默认震荡
             upper = float(warmup["high"].tail(50).max())
@@ -64,15 +69,20 @@ class AIDecider:
         state_text = P.state_to_text(state)
         system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text)
         d = None
+        raw = ""
         for attempt in range(2):  # 偶发空输出 -> 重试一次
             txt, usage = llm.chat(system, user, max_tokens=self.mtd,
                                   temperature=self.temp)
             self._acc(usage)
+            raw = txt
             try:
                 d = llm.extract_json(txt)
                 break
             except ValueError:
                 continue
+        # 记回放数据：这步发给 AI 的全文 + 经验卡 + 原始输出
+        self.last_trace = {"phase": "decide", "system": system, "user": user,
+                           "cards_text": cards_text, "raw_output": raw}
         if d is None:
             return BarDecision("hold", reason="模型两次无JSON，保守不动")
         action = d.get("action", "hold")
