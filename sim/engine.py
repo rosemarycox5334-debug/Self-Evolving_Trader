@@ -332,11 +332,13 @@ def _final_R(pos: Position, exit_px: float, risk: float, outcome: str) -> float:
 
 
 def _snap(j, bar, state, dec: BarDecision, extra=None):
+    e = extra or {}
+    e.setdefault("cards_used", [])
     return {
         "bar_index": int(j),
         "bar": [float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])],
         "pending": asdict(state.pending) if state.pending else None,
         "position": asdict(state.position) if state.position else None,
         "decision": asdict(dec),
-        "extra": extra or {},
+        "extra": e,
     }
