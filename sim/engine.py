@@ -18,11 +18,12 @@ from . import data as D
 
 @dataclass
 class ZonePlan:
-    """开局 AI 给出的上下价和周期。"""
+    """开局 AI 给出的上下价和周期。skip>0 表示这段没机会、快进 skip 根再重判。"""
     cycle: str
     upper: float          # 上方价（阻力）
     lower: float          # 下方价（支撑）
     reason: str = ""
+    skip: int = 0         # 0=正常做；>0=跳过这么多根 K 线再重新判
 
 
 @dataclass
@@ -218,6 +219,22 @@ def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
     i0 = start_index if start_index is not None else pick_start(df, rng, train_only)
     warmup = df.iloc[i0 - C.WARMUP_BARS:i0].reset_index(drop=True)
     plan = decider.plan(warmup)
+
+    # 跳过循环：AI 判这段没机会(铁丝网)就快进 skip 根再重判，最多 MAX_SKIP 次
+    skip_events = []
+    skip_count = 0
+    max_i0 = len(df) - C.MAX_BARS - 2
+    while plan.skip > 0 and skip_count < C.MAX_SKIP:
+        new_i0 = i0 + plan.skip
+        if new_i0 > max_i0:            # 数据不够跳了
+            break
+        skip_events.append({"event": "skip", "from_bar": int(i0), "n": int(plan.skip),
+                            "to_bar": int(new_i0), "reason": plan.reason})
+        i0 = new_i0
+        skip_count += 1
+        warmup = df.iloc[i0 - C.WARMUP_BARS:i0].reset_index(drop=True)
+        plan = decider.plan(warmup)
+
     atr = float(df["atr"].iloc[i0])
     half = C.ATR_MULT * atr
     upper_band = (plan.upper - half, plan.upper + half)
@@ -232,6 +249,14 @@ def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
     state = EpisodeState()
     rezone_count = 0
     engaged = False  # 是否已碰到区间、开始逐根分析
+    for ev in skip_events:
+        ep.steps.append(ev)
+    # 跳满还在说跳 -> 这局作废（一直没机会）
+    if plan.skip > 0 and skip_count >= C.MAX_SKIP:
+        ep.outcome = "多次跳过无机会"
+        ep.steps.append({"event": "init_zone", "upper": plan.upper, "lower": plan.lower,
+                         "cycle": plan.cycle, "reason": plan.reason})
+        return ep
     ep.steps.append({"event": "init_zone", "upper": plan.upper, "lower": plan.lower,
                      "cycle": plan.cycle, "reason": plan.reason})
 

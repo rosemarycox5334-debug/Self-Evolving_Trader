@@ -56,8 +56,16 @@ class AIDecider:
         if upper < lower:
             upper, lower = lower, upper
         self.last_cycle = cycle
+        # 跳过：AI 给的 skip 根数，夹在 [SKIP_MIN, SKIP_MAX]；0 或缺省=不跳
+        skip = 0
+        try:
+            sv = int(d.get("skip", 0) or 0)
+            if sv > 0:
+                skip = max(C.SKIP_MIN, min(C.SKIP_MAX, sv))
+        except (TypeError, ValueError):
+            skip = 0
         return ZonePlan(cycle=cycle, upper=upper, lower=lower,
-                        reason=str(d.get("reason", ""))[:300])
+                        reason=str(d.get("reason", ""))[:300], skip=skip)
 
     def decide(self, ctx: pd.DataFrame, state: EpisodeState) -> BarDecision:
         # 用上一根模型报告的周期选 seed 和卡（第一根用开局 plan 的周期）。

@@ -233,7 +233,11 @@ $('reset').onclick=()=>{ if(!EP)return; view.off=0; view.span=EP.meta.chart.m15.
 // ---------- 右侧面板 ----------
 function drawPanel(){
   const s=STEPS[cur], p=$('panel');
-  if('event'in s){ p.innerHTML=`<div class="card-sec"><h3>事件：${s.event}</h3>`+
+  if('event'in s){
+    if(s.event==='skip'){ p.innerHTML=`<div class="card-sec"><h3>跳过 ${s.n} 根（铁丝网/没机会）</h3>`+
+      `<div class="kv"><b>从bar</b> ${s.from_bar} → ${s.to_bar}</div>`+
+      (s.reason?`<div class="reason">${esc(s.reason)}</div>`:'')+`</div>`; return; }
+    p.innerHTML=`<div class="card-sec"><h3>事件：${s.event}</h3>`+
     (s.upper?`<div class="kv"><b>上/下价</b> ${s.upper} / ${s.lower}</div>`:'')+
     (s.cycle?`<div class="kv"><b>周期</b> ${s.cycle}</div>`:'')+
     (s.reason?`<div class="reason">${esc(s.reason)}</div>`:'')+`</div>`; return; }
