@@ -59,10 +59,15 @@ def extract_cards_from_episode(ep_dict: dict, df: pd.DataFrame) -> list[dict]:
         # 周期强制归到五类之一；AI 自由发挥的名字退回这局的周期
         raw_cycle = dec.get("cycle") or ""
         step_cycle = raw_cycle if raw_cycle in C.CYCLES else cycle
+        # 存当时 AI 看到的 H1 大周期（只含已收盘的，无未来函数）
+        m15_close = int(df.iloc[j]["time"]) + 900
+        h1 = D.h1_closed_before(m15_close, C.H1_CONTEXT_BARS)
+        h1_bars = _bars_text(h1) if len(h1) else ""
         cards.append({
             "card_id": f"{ep_dict['episode_id']}_b{j}",
             "cycle": step_cycle,
             "bars": _bars_text(ctx),
+            "h1_bars": h1_bars,            # 当时的 H1 大周期
             "reason": dec.get("reason", ""),   # 完整理由，不精简
             "decision": {"action": act, "side": dec.get("side", ""),
                          "entry": dec.get("entry", 0), "sl": dec.get("sl", 0),
@@ -242,7 +247,8 @@ def pick_cards_text(cycle: str, around_time: int | None = None) -> str:
         tag = "赢" if res["R"] > 0 else "亏"
         lines.append(
             f"[例{i} {tag} R={res['R']} 周期={c['cycle']}]\n"
-            f"当时看到的K线(开高低收): {c['bars']}\n"
+            + (f"当时H1大周期(开高低收ema20): {c['h1_bars']}\n" if c.get("h1_bars") else "")
+            + f"当时M15(开高低收ema20): {c['bars']}\n"
             f"当时的想法: {c['reason']}\n"
             f"当时决策: {d['action']} {d['side']} 入场{d['entry']} 止损{d['sl']} tp1={d['tp1']} tp2={d['tp2']}\n"
             f"最终结果: {res['outcome']} R={res['R']}"

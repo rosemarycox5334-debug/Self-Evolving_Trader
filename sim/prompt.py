@@ -6,6 +6,7 @@ from __future__ import annotations
 import functools
 import pandas as pd
 from . import config as C
+from . import data as D
 
 
 @functools.lru_cache(maxsize=16)
@@ -38,8 +39,11 @@ def cycle_seed(cycle: str) -> str:
 
 
 def bars_to_text(df: pd.DataFrame, last_n: int | None = None) -> str:
-    """K 线转紧凑文本。隐藏时间，只给序号与 OHLC + EMA20。
-    EMA20 为该根及之前收盘价的指数均线，无未来函数。"""
+    """M15 K 线转紧凑文本。隐藏时间，只给序号与 OHLC + EMA20。"""
+    return _bars_core(df, last_n)
+
+
+def _bars_core(df: pd.DataFrame, last_n: int | None = None) -> str:
     if last_n:
         df = df.tail(last_n)
     has_ema = "ema20" in df.columns
@@ -54,33 +58,49 @@ def bars_to_text(df: pd.DataFrame, last_n: int | None = None) -> str:
     return "\n".join(lines)
 
 
+def h1_text(m15_close_time: int) -> str:
+    """给 AI 看的 H1 大周期文本：只含已收盘的 H1（无未来函数），最近 N 根。"""
+    h1 = D.h1_closed_before(m15_close_time, C.H1_CONTEXT_BARS)
+    if len(h1) == 0:
+        return ""
+    return _bars_core(h1)
+
+
 # ---------- 阶段一：开局 plan ----------
 
-PLAN_SYSTEM = """你是价格行为交易分析师。下面给你一段黄金 M15 K 线（已隐藏日期）。
-每根给了：序号 开 高 低 收 ema20。最后一列 ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信息）。
+PLAN_SYSTEM = """你是价格行为交易分析师。下面给你黄金的两个周期 K 线（已隐藏日期）：
+大周期 H1（已收盘，定大方向）和当前周期 M15（找入场）。每根给了：序号 开 高 低 收 ema20。
+最后一列 ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信息）。
+先看 H1 定大方向（多头/空头/震荡），再看 M15 的具体结构。
 价格行为里 20EMA 很重要：强趋势里价格常沿 20EMA 走、回调到 20EMA 附近；震荡里价格在 20EMA 两侧反复穿越、均线走平。
-你的任务：判断当前市场周期，并给出上下两个关键价格（上方阻力、下方支撑）。
+你的任务：判断当前 M15 的市场周期，并给出上下两个关键价格（上方阻力、下方支撑）。
 市场周期只能是这五个之一：极速上涨、极速下跌、上涨通道、下跌通道、震荡区间。
 
 下面的资料和例子都只是参考，不是规则。你可以不照做。
 如果你看到的行情和资料不一样，按你自己的判断来。
 
 只输出一个 JSON，不要任何别的文字：
-{"cycle":"五选一","upper":上方价(数字),"lower":下方价(数字),"reason":"为什么，一两句，说清你参考了什么或为什么没参考"}
+{"cycle":"五选一","upper":上方价(数字),"lower":下方价(数字),"reason":"为什么，一两句，说清大周期H1方向和你参考了什么"}
 """
 
 
 def build_plan_prompt(warmup: pd.DataFrame) -> tuple[str, str]:
     system = PLAN_SYSTEM + "\n\n【全部参考资料（五个周期都在里面，自己判断是哪个）】\n" + all_seed()
-    user = "最近 K 线（0=最新）:\n" + bars_to_text(warmup, C.CONTEXT_BARS)
-    return system, user
+    m15_close = int(warmup["time"].iloc[-1]) + 900
+    h1 = h1_text(m15_close)
+    parts = []
+    if h1:
+        parts.append("【大周期 H1（已收盘，定大方向；0=最新已收盘的H1）】\n" + h1)
+    parts.append("【当前周期 M15（0=最新）】\n" + bars_to_text(warmup, C.CONTEXT_BARS))
+    return system, "\n\n".join(parts)
 
 
 # ---------- 阶段二：逐根 decide ----------
 
-DECIDE_SYSTEM = """你是价格行为交易分析师，正在逐根 K 线做决策。黄金 M15，日期已隐藏。
-K 线每根给了：序号 开 高 低 收 ema20。最后一列 ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信息）。
-价格行为里要结合 20EMA 看：收盘在 20EMA 哪一侧、价格是否沿均线运行、回调是否到均线附近、均线是否走平。
+DECIDE_SYSTEM = """你是价格行为交易分析师，正在逐根 K 线做决策。黄金，日期已隐藏。
+给你两个周期：大周期 H1（已收盘，定大方向）和当前周期 M15（逐根决策）。每根给了：序号 开 高 低 收 ema20。
+最后一列 ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信息）。
+先用 H1 看大方向，再在 M15 上顺大方向找入场；结合 20EMA 看（收盘在均线哪一侧、是否回踩均线、均线斜率）。
 价格已经碰到你标的支撑或阻力区，现在每根新 K 线你都要做一个决策。
 
 你能选的动作（action）只有这些：
@@ -114,8 +134,12 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
     parts = []
     if cards_text:
         parts.append("【过去的例子，有赢有亏，只说明当时发生了什么，不保证现在也一样】\n" + cards_text)
+    m15_close = int(ctx["time"].iloc[-1]) + 900
+    h1 = h1_text(m15_close)
+    if h1:
+        parts.append("【大周期 H1（已收盘，定大方向；0=最新已收盘的H1）】\n" + h1)
     parts.append("【当前持仓/挂单状态】\n" + state_text)
-    parts.append("【最近 K 线（0=最新）】\n" + bars_to_text(ctx, C.CONTEXT_BARS))
+    parts.append("【当前周期 M15（0=最新）】\n" + bars_to_text(ctx, C.CONTEXT_BARS))
     user = "\n\n".join(parts)
     return system, user
 

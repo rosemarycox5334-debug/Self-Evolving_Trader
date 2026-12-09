@@ -23,6 +23,30 @@ def _ema(close: pd.Series, n: int) -> pd.Series:
     return close.ewm(span=n, adjust=False, min_periods=n).mean()
 
 
+@functools.lru_cache(maxsize=1)
+def load_h1() -> pd.DataFrame:
+    """加载 H1 大周期，升序。time 为秒级 Unix(该根开盘时间)。附带 ATR 与 EMA20。
+    H1 每根覆盖 3600 秒，收盘时间 = time + 3600。"""
+    df = pd.read_parquet(C.H1_PATH)
+    df = df[["time", "open", "high", "low", "close", "tick_volume"]].copy()
+    df = df.sort_values("time").reset_index(drop=True)
+    df["atr"] = _atr(df, C.ATR_PERIOD)
+    df["ema20"] = _ema(df["close"], 20)
+    df["close_time"] = df["time"] + 3600   # 该根 H1 收盘的秒级时间
+    return df
+
+
+def h1_closed_before(m15_time_s: int, n: int | None = None) -> pd.DataFrame:
+    """取在给定 M15 时间点之前"已经完整收盘"的 H1，最近 n 根。
+    防未来函数：只要 close_time <= m15_time_s 的 H1（当前还在走的那根 H1 不给）。
+    m15_time_s 用该 M15 根的收盘时间(time+900)判断。"""
+    h = load_h1()
+    closed = h[h["close_time"] <= m15_time_s]
+    if n:
+        closed = closed.tail(n)
+    return closed.reset_index(drop=True)
+
+
 def _atr(df: pd.DataFrame, n: int) -> pd.Series:
     """Wilder ATR。"""
     h, l, c = df["high"], df["low"], df["close"]

@@ -5,6 +5,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # 数据路径
 M15_PATH = Path(r"D:\MT5_K线数据\XAUUSD_M15.parquet")
+H1_PATH = Path(r"D:\MT5_K线数据\XAUUSD_H1.parquet")
 TICK_DIR = Path(r"D:\MT5_tick数据\tickmonths")
 TICK_PRICE_SCALE = 100.0        # tick 里的 bid_p/ask_p 要除以这个数
 
@@ -31,7 +32,8 @@ MAX_BARS = 80                   # 碰到区间后，一局最多走多少根
 ATR_PERIOD = 14
 ATR_MULT = 1.0                  # 区间宽度 = 上/下价 ± ATR_MULT * ATR
 ZONE_LEAVE_ATR = 1.0            # 价格离区间超过这么多 ATR 且无单无仓 -> 结束
-CONTEXT_BARS = 100              # 每次决策给 AI 看的 K 线根数（也是经验卡里存的根数）
+CONTEXT_BARS = 100              # 每次决策给 AI 看的 M15 K 线根数（也是经验卡里存的根数）
+H1_CONTEXT_BARS = 80            # 每次决策给 AI 看多少根"已收盘"的 H1（大周期，防未来函数）
 
 # 换区间：价格走远时让 AI 重新给上下价
 REZONE_LEAVE_ATR = 2.0          # 收盘离开当前区间这么多 ATR（且无单无仓）-> 换区间
