@@ -40,11 +40,11 @@ REZONE_LEAVE_ATR = 2.0          # 收盘离开当前区间这么多 ATR（且无
 MAX_REZONE = 3                  # 一局最多换几次区间，超过则结束（未成交）
 
 # 经验卡
-CARDS_PER_SIDE = 6              # 发卡：盈利最多6 + 亏损最多6（不随机抽，发现有的）
+CARDS_PER_SIDE = 15            # 发卡：盈利最多15 + 亏损最多15（不随机抽，发现有的）
 CARD_WIN_R = 0.0                # R > 这个值 = 赢卡
 CARD_LOSS_R = 0.0              # R < 这个值 = 亏卡（R==0 不发）
-COMPRESS_TRIGGER = 10          # 某周期盈利卡或亏损卡攒到这个数 -> 压缩一次
-COMPRESS_KEEP = 6              # 压缩后每侧留几张（让 AI 选）
+COMPRESS_TRIGGER = 25          # 某周期盈利卡或亏损卡攒到这个数 -> 压缩一次
+COMPRESS_KEEP = 15            # 压缩后每侧留几张（让 AI 选）
 OVERLAP_EXCLUDE_DAYS = 3        # 发卡时排除与当前局时间窗前后各 N 天重叠的卡
 COMPRESSED_OUT_DIR = CARDS_DIR / "compressed_out"   # 被压缩掉的卡归档到这里（不删）
 COMPRESS_LOG = CARDS_DIR / "_compress_log.jsonl"     # 每次压缩记录：留谁删谁+AI理由
