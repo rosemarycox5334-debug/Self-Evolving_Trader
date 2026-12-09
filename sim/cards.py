@@ -23,9 +23,14 @@ def _archive_file(cycle: str) -> Path:
 
 
 def _bars_text(df: pd.DataFrame) -> str:
+    """每根格式：开,高,低,收,ema20（含 EMA20，无未来函数）。"""
     out = []
+    has_ema = "ema20" in df.columns
     for _, r in df.iterrows():
-        out.append(f"{r['open']:.2f},{r['high']:.2f},{r['low']:.2f},{r['close']:.2f}")
+        if has_ema and pd.notna(r["ema20"]):
+            out.append(f"{r['open']:.2f},{r['high']:.2f},{r['low']:.2f},{r['close']:.2f},{r['ema20']:.2f}")
+        else:
+            out.append(f"{r['open']:.2f},{r['high']:.2f},{r['low']:.2f},{r['close']:.2f}")
     return ";".join(out)
 
 

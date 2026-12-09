@@ -18,7 +18,7 @@ def _read_seed(name: str) -> str:
 def all_seed() -> str:
     """把 seed 目录下所有资料拼成一段，每次决策都整体给模型。
     顺序：人设 -> 逐棒检查单 -> 五个周期文件。"""
-    order = ["00_人设与思维.txt", "01_逐棒检查单.txt",
+    order = ["00_人设与思维.txt", "01_逐棒检查单.txt", "02_EMA20用法.txt",
              "cycle_极速上涨.txt", "cycle_极速下跌.txt",
              "cycle_上涨通道.txt", "cycle_下跌通道.txt", "cycle_震荡区间.txt"]
     parts = []
@@ -38,20 +38,27 @@ def cycle_seed(cycle: str) -> str:
 
 
 def bars_to_text(df: pd.DataFrame, last_n: int | None = None) -> str:
-    """K 线转紧凑文本。隐藏时间，只给序号与 OHLC。"""
+    """K 线转紧凑文本。隐藏时间，只给序号与 OHLC + EMA20。
+    EMA20 为该根及之前收盘价的指数均线，无未来函数。"""
     if last_n:
         df = df.tail(last_n)
-    lines = ["序号 开 高 低 收"]
+    has_ema = "ema20" in df.columns
+    lines = ["序号 开 高 低 收 ema20" if has_ema else "序号 开 高 低 收"]
     base = len(df)
     for k, (_, r) in enumerate(df.iterrows()):
         idx = k - base + 1  # ...-2,-1,0（0=最新一根）
-        lines.append(f"{idx} {r['open']:.2f} {r['high']:.2f} {r['low']:.2f} {r['close']:.2f}")
+        if has_ema and pd.notna(r["ema20"]):
+            lines.append(f"{idx} {r['open']:.2f} {r['high']:.2f} {r['low']:.2f} {r['close']:.2f} {r['ema20']:.2f}")
+        else:
+            lines.append(f"{idx} {r['open']:.2f} {r['high']:.2f} {r['low']:.2f} {r['close']:.2f}")
     return "\n".join(lines)
 
 
 # ---------- 阶段一：开局 plan ----------
 
 PLAN_SYSTEM = """你是价格行为交易分析师。下面给你一段黄金 M15 K 线（已隐藏日期）。
+每根给了：序号 开 高 低 收 ema20。最后一列 ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信息）。
+价格行为里 20EMA 很重要：强趋势里价格常沿 20EMA 走、回调到 20EMA 附近；震荡里价格在 20EMA 两侧反复穿越、均线走平。
 你的任务：判断当前市场周期，并给出上下两个关键价格（上方阻力、下方支撑）。
 市场周期只能是这五个之一：极速上涨、极速下跌、上涨通道、下跌通道、震荡区间。
 
@@ -72,6 +79,8 @@ def build_plan_prompt(warmup: pd.DataFrame) -> tuple[str, str]:
 # ---------- 阶段二：逐根 decide ----------
 
 DECIDE_SYSTEM = """你是价格行为交易分析师，正在逐根 K 线做决策。黄金 M15，日期已隐藏。
+K 线每根给了：序号 开 高 低 收 ema20。最后一列 ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信息）。
+价格行为里要结合 20EMA 看：收盘在 20EMA 哪一侧、价格是否沿均线运行、回调是否到均线附近、均线是否走平。
 价格已经碰到你标的支撑或阻力区，现在每根新 K 线你都要做一个决策。
 
 你能选的动作（action）只有这些：

@@ -8,12 +8,19 @@ from . import config as C
 
 @functools.lru_cache(maxsize=1)
 def load_m15() -> pd.DataFrame:
-    """加载 M15，按时间升序。time 为秒级 Unix。附带 ATR。"""
+    """加载 M15，按时间升序。time 为秒级 Unix。附带 ATR 与 EMA20。"""
     df = pd.read_parquet(C.M15_PATH)
     df = df[["time", "open", "high", "low", "close", "tick_volume"]].copy()
     df = df.sort_values("time").reset_index(drop=True)
     df["atr"] = _atr(df, C.ATR_PERIOD)
+    df["ema20"] = _ema(df["close"], 20)
     return df
+
+
+def _ema(close: pd.Series, n: int) -> pd.Series:
+    """EMA。递推只依赖过去的收盘价，无未来函数。
+    第 i 根的值只用到 close[0..i]。"""
+    return close.ewm(span=n, adjust=False, min_periods=n).mean()
 
 
 def _atr(df: pd.DataFrame, n: int) -> pd.Series:
