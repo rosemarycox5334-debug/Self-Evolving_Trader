@@ -1,0 +1,83 @@
+"""数据加载：M15 K 线 + tick。时间对齐、tick 价格还原。"""
+from __future__ import annotations
+import functools
+import numpy as np
+import pandas as pd
+from . import config as C
+
+
+@functools.lru_cache(maxsize=1)
+def load_m15() -> pd.DataFrame:
+    """加载 M15，按时间升序。time 为秒级 Unix。附带 ATR。"""
+    df = pd.read_parquet(C.M15_PATH)
+    df = df[["time", "open", "high", "low", "close", "tick_volume"]].copy()
+    df = df.sort_values("time").reset_index(drop=True)
+    df["atr"] = _atr(df, C.ATR_PERIOD)
+    return df
+
+
+def _atr(df: pd.DataFrame, n: int) -> pd.Series:
+    """Wilder ATR。"""
+    h, l, c = df["high"], df["low"], df["close"]
+    prev_c = c.shift(1)
+    tr = pd.concat([h - l, (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
+    return tr.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
+
+
+def is_train(ts: int) -> bool:
+    return ts < C.TRAIN_END
+
+
+def is_test(ts: int) -> bool:
+    return ts >= C.TEST_START
+
+
+# ---------- tick ----------
+
+def _tick_path(year: int, month: int):
+    return C.TICK_DIR / f"XAUUSD_{year:04d}{month:02d}.parquet"
+
+
+@functools.lru_cache(maxsize=12)
+def _load_tick_month(year: int, month: int) -> pd.DataFrame | None:
+    """加载某月 tick，价格已除以 scale。ms 为毫秒级。缺文件返回 None。"""
+    p = _tick_path(year, month)
+    if not p.exists():
+        return None
+    t = pd.read_parquet(p)
+    t = t.sort_values("ms").reset_index(drop=True)
+    t["bid"] = t["bid_p"] / C.TICK_PRICE_SCALE
+    t["ask"] = t["ask_p"] / C.TICK_PRICE_SCALE
+    return t[["ms", "bid", "ask"]]
+
+
+def ticks_in_bar(bar_time_s: int, bar_seconds: int = 900) -> pd.DataFrame | None:
+    """取某根 M15 K 线覆盖时间段内的 tick。bar_time_s 是该根的开盘秒级时间。
+    返回 None 表示该段无 tick（成交只能退回用 K 线 OHLC）。"""
+    import datetime as dt
+    start_ms = bar_time_s * 1000
+    end_ms = (bar_time_s + bar_seconds) * 1000
+    d = dt.datetime.fromtimestamp(bar_time_s, tz=dt.timezone.utc)
+    frames = []
+    for y, m in {(d.year, d.month), ((d + dt.timedelta(seconds=bar_seconds)).year,
+                                     (d + dt.timedelta(seconds=bar_seconds)).month)}:
+        tm = _load_tick_month(y, m)
+        if tm is not None:
+            frames.append(tm)
+    if not frames:
+        return None
+    t = pd.concat(frames).drop_duplicates("ms").sort_values("ms")
+    seg = t[(t["ms"] >= start_ms) & (t["ms"] < end_ms)]
+    return seg if len(seg) else None
+
+
+if __name__ == "__main__":
+    df = load_m15()
+    print("M15 根数:", len(df))
+    print("时间范围:", df["time"].iloc[0], "->", df["time"].iloc[-1])
+    print("ATR 有效起点:", df["atr"].first_valid_index())
+    print(df.tail(3).to_string())
+    # 抽一根训练期的 K 线试 tick
+    row = df[df["time"].apply(is_train)].iloc[-1]
+    seg = ticks_in_bar(int(row["time"]))
+    print("该根 tick 数:", 0 if seg is None else len(seg))

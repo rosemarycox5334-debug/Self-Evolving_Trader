@@ -1,0 +1,45 @@
+"""全局配置。改默认规则就改这里。"""
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# 数据路径
+M15_PATH = Path(r"D:\MT5_K线数据\XAUUSD_M15.parquet")
+TICK_DIR = Path(r"D:\MT5_tick数据\tickmonths")
+TICK_PRICE_SCALE = 100.0        # tick 里的 bid_p/ask_p 要除以这个数
+
+# 产物路径
+SEED_DIR = ROOT / "knowledge" / "seed"
+CARDS_DIR = ROOT / "knowledge" / "cards"
+EPISODES_DIR = ROOT / "episodes"
+EPISODES_CSV = ROOT / "episodes.csv"
+
+# 市场周期（五类）
+CYCLES = ["极速上涨", "极速下跌", "上涨通道", "下跌通道", "震荡区间"]
+
+# 训练期 / 测试期切分（按 K 线收盘时间，秒级 Unix）
+# 测试期只读，不写入经验卡
+import datetime as _dt
+def _ts(y, m=1, d=1):
+    return int(_dt.datetime(y, m, d, tzinfo=_dt.timezone.utc).timestamp())
+TRAIN_END = _ts(2025, 1, 1)     # < 这个时间 = 训练期
+TEST_START = TRAIN_END          # >= 这个时间 = 测试期
+
+# 一局参数
+WARMUP_BARS = 200               # AI 开局先看多少根（给出上下价和周期）
+MAX_BARS = 80                   # 碰到区间后，一局最多走多少根
+ATR_PERIOD = 14
+ATR_MULT = 1.0                  # 区间宽度 = 上/下价 ± ATR_MULT * ATR
+ZONE_LEAVE_ATR = 1.0            # 价格离区间超过这么多 ATR 且无单无仓 -> 结束
+CONTEXT_BARS = 100              # 每次决策给 AI 看的 K 线根数（也是经验卡里存的根数）
+
+# 经验卡
+CARDS_PER_SIDE = 3              # 每次发卡：赢 3 张 + 亏 3 张
+CARD_WIN_R = 0.0                # R > 这个值 = 赢卡
+CARD_LOSS_R = 0.0              # R < 这个值 = 亏卡（R==0 不发）
+MAX_CARDS_PER_CYCLE = 200       # 每个周期最多留多少张卡
+OVERLAP_EXCLUDE_DAYS = 3        # 发卡时排除与当前局时间窗前后各 N 天重叠的卡
+
+# 成交：点差/滑点/手续费先不考虑
+# 同一根 K 线里同时碰到止损和止盈时，用 tick 判断谁先到
+USE_TICK_FOR_SAME_BAR = True
