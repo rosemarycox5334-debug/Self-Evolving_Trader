@@ -33,6 +33,10 @@ ATR_MULT = 1.0                  # 区间宽度 = 上/下价 ± ATR_MULT * ATR
 ZONE_LEAVE_ATR = 1.0            # 价格离区间超过这么多 ATR 且无单无仓 -> 结束
 CONTEXT_BARS = 100              # 每次决策给 AI 看的 K 线根数（也是经验卡里存的根数）
 
+# 换区间：价格走远时让 AI 重新给上下价
+REZONE_LEAVE_ATR = 2.0          # 收盘离开当前区间这么多 ATR（且无单无仓）-> 换区间
+MAX_REZONE = 3                  # 一局最多换几次区间，超过则结束（未成交）
+
 # 经验卡
 CARDS_PER_SIDE = 3              # 每次发卡：赢 3 张 + 亏 3 张
 CARD_WIN_R = 0.0                # R > 这个值 = 赢卡

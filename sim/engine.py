@@ -209,8 +209,8 @@ def pick_start(df: pd.DataFrame, rng: random.Random, train_only=True) -> int:
 
 
 def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
-                rng: random.Random, train_only=True) -> Episode:
-    i0 = pick_start(df, rng, train_only)
+                rng: random.Random, train_only=True, start_index: int | None = None) -> Episode:
+    i0 = start_index if start_index is not None else pick_start(df, rng, train_only)
     warmup = df.iloc[i0 - C.WARMUP_BARS:i0].reset_index(drop=True)
     plan = decider.plan(warmup)
     atr = float(df["atr"].iloc[i0])
@@ -225,8 +225,11 @@ def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
         atr=atr, zone_plan_reason=plan.reason,
     )
     state = EpisodeState()
-
+    rezone_count = 0
     engaged = False  # 是否已碰到区间、开始逐根分析
+    ep.steps.append({"event": "init_zone", "upper": plan.upper, "lower": plan.lower,
+                     "cycle": plan.cycle, "reason": plan.reason})
+
     for step in range(C.MAX_BARS):
         j = i0 + step
         bar = df.iloc[j]
@@ -236,12 +239,37 @@ def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
             if _touches_zone(bar, upper_band, lower_band):
                 engaged = True
             else:
-                # 离区间太远且无单无仓 -> 这局作废
+                # 还没碰到区间、价格已走远且无单无仓 -> 换区间（而不是作废）
                 mid = (plan.upper + plan.lower) / 2
-                if abs(bar["close"] - mid) > (abs(plan.upper - plan.lower) / 2 + C.ZONE_LEAVE_ATR * atr) \
+                half_span = abs(plan.upper - plan.lower) / 2
+                if abs(bar["close"] - mid) > (half_span + C.REZONE_LEAVE_ATR * atr) \
                         and state.pending is None and state.position is None:
-                    ep.outcome = "未触发作废"
+                    if rezone_count >= C.MAX_REZONE:
+                        ep.outcome = "多次换区间未触发"
+                        return ep
+                    plan, upper_band, lower_band, atr = _rezone(df, decider, j, atr)
+                    rezone_count += 1
+                    ep.steps.append({"event": "rezone", "bar_index": int(j),
+                                     "upper": plan.upper, "lower": plan.lower,
+                                     "cycle": plan.cycle, "reason": plan.reason,
+                                     "count": rezone_count})
+                continue
+
+        # 已碰过区间：若无单无仓且价格又走远，也让 AI 换区间
+        if engaged and state.pending is None and state.position is None:
+            mid = (plan.upper + plan.lower) / 2
+            half_span = abs(plan.upper - plan.lower) / 2
+            if abs(bar["close"] - mid) > (half_span + C.REZONE_LEAVE_ATR * atr):
+                if rezone_count >= C.MAX_REZONE:
+                    ep.outcome = "多次换区间未成交"
                     return ep
+                plan, upper_band, lower_band, atr = _rezone(df, decider, j, atr)
+                rezone_count += 1
+                engaged = False  # 换了新区间，重新等它被碰到
+                ep.steps.append({"event": "rezone", "bar_index": int(j),
+                                 "upper": plan.upper, "lower": plan.lower,
+                                 "cycle": plan.cycle, "reason": plan.reason,
+                                 "count": rezone_count})
                 continue
 
         # 先判已有持仓是否出场（持仓本根之前已存在，本根极值可判）
@@ -281,6 +309,17 @@ def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
     else:
         ep.outcome = "未成交超时"
     return ep
+
+
+def _rezone(df, decider, j, prev_atr):
+    """价格走远时让 AI 重新给上下价。用到当前根为止的最近 K 线当 warmup。"""
+    recent = df.iloc[max(0, j - C.WARMUP_BARS):j].reset_index(drop=True)
+    new_plan = decider.plan(recent)
+    new_atr = float(df["atr"].iloc[j]) if not np.isnan(df["atr"].iloc[j]) else prev_atr
+    half = C.ATR_MULT * new_atr
+    upper_band = (new_plan.upper - half, new_plan.upper + half)
+    lower_band = (new_plan.lower - half, new_plan.lower + half)
+    return new_plan, upper_band, lower_band, new_atr
 
 
 def _apply_decision(dec: BarDecision, state: EpisodeState):
