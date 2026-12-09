@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+
+# 运行产物
+episodes/*.json
+episodes.csv
+knowledge/cards/*.jsonl
+*.log
+
+# 保留目录占位
+!episodes/.gitkeep
+!knowledge/cards/.gitkeep
