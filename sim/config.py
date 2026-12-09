@@ -19,12 +19,16 @@ EPISODES_CSV = ROOT / "episodes.csv"
 CYCLES = ["极速上涨", "极速下跌", "上涨通道", "下跌通道", "震荡区间"]
 
 # 训练期 / 测试期切分（按 K 线收盘时间，秒级 Unix）
-# 测试期只读，不写入经验卡
+# 用户设定：训练和测试都用 2026，不分期，全部算训练期（能写卡）
 import datetime as _dt
 def _ts(y, m=1, d=1):
     return int(_dt.datetime(y, m, d, tzinfo=_dt.timezone.utc).timestamp())
-TRAIN_END = _ts(2025, 1, 1)     # < 这个时间 = 训练期
+TRAIN_END = _ts(2027, 1, 1)     # < 这个时间 = 训练期（2026 全在内）
 TEST_START = TRAIN_END          # >= 这个时间 = 测试期
+
+# 抽行情只在这个时间窗内随机挑开局点（固定 2026）
+SAMPLE_START = _ts(2026, 1, 1)
+SAMPLE_END = _ts(2027, 1, 1)
 
 # 一局参数
 WARMUP_BARS = 200               # AI 开局先看多少根（给出上下价和周期）

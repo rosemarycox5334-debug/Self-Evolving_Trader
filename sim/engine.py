@@ -194,18 +194,23 @@ def _which_first(pos: Position, bar_time: int, sl_price: float, tp_price: float)
 
 
 def pick_start(df: pd.DataFrame, rng: random.Random, train_only=True) -> int:
-    """随机挑一个开局点（warmup 之后还要留够推进空间）。"""
+    """随机挑一个开局点（warmup 之后还要留够推进空间）。
+    开局时间固定在 [SAMPLE_START, SAMPLE_END) 窗内（用户设定：2026）。"""
     lo = C.WARMUP_BARS + C.ATR_PERIOD + 1
     hi = len(df) - C.MAX_BARS - 2
-    for _ in range(200):
+    s_lo = getattr(C, "SAMPLE_START", None)
+    s_hi = getattr(C, "SAMPLE_END", None)
+    for _ in range(500):
         i = rng.randint(lo, hi)
         ts = int(df["time"].iloc[i])
+        if s_lo is not None and not (s_lo <= ts < s_hi):
+            continue
         if train_only and not D.is_train(ts):
             continue
         if np.isnan(df["atr"].iloc[i]):
             continue
         return i
-    raise RuntimeError("找不到合适的开局点")
+    raise RuntimeError("找不到合适的开局点（检查 SAMPLE_START/END 是否在数据范围内）")
 
 
 def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
