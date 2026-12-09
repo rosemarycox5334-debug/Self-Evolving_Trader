@@ -1,0 +1,124 @@
+"""提示词组装：K 线紧凑文本、seed 加载、plan/decide 两阶段提示。
+
+时间一律隐藏：K 线只给相对序号和 OHLC，不给日期。
+"""
+from __future__ import annotations
+import functools
+import pandas as pd
+from . import config as C
+
+
+@functools.lru_cache(maxsize=16)
+def _read_seed(name: str) -> str:
+    p = C.SEED_DIR / name
+    return p.read_text(encoding="utf-8") if p.exists() else ""
+
+
+@functools.lru_cache(maxsize=1)
+def all_seed() -> str:
+    """把 seed 目录下所有资料拼成一段，每次决策都整体给模型。
+    顺序：人设 -> 逐棒检查单 -> 五个周期文件。"""
+    order = ["00_人设与思维.txt", "01_逐棒检查单.txt",
+             "cycle_极速上涨.txt", "cycle_极速下跌.txt",
+             "cycle_上涨通道.txt", "cycle_下跌通道.txt", "cycle_震荡区间.txt"]
+    parts = []
+    for name in order:
+        txt = _read_seed(name)
+        if txt:
+            parts.append(f"===== {name} =====\n{txt}")
+    return "\n\n".join(parts)
+
+
+def persona_and_checklist() -> str:
+    return _read_seed("00_人设与思维.txt") + "\n\n" + _read_seed("01_逐棒检查单.txt")
+
+
+def cycle_seed(cycle: str) -> str:
+    return _read_seed(f"cycle_{cycle}.txt")
+
+
+def bars_to_text(df: pd.DataFrame, last_n: int | None = None) -> str:
+    """K 线转紧凑文本。隐藏时间，只给序号与 OHLC。"""
+    if last_n:
+        df = df.tail(last_n)
+    lines = ["序号 开 高 低 收"]
+    base = len(df)
+    for k, (_, r) in enumerate(df.iterrows()):
+        idx = k - base + 1  # ...-2,-1,0（0=最新一根）
+        lines.append(f"{idx} {r['open']:.2f} {r['high']:.2f} {r['low']:.2f} {r['close']:.2f}")
+    return "\n".join(lines)
+
+
+# ---------- 阶段一：开局 plan ----------
+
+PLAN_SYSTEM = """你是价格行为交易分析师。下面给你一段黄金 M15 K 线（已隐藏日期）。
+你的任务：判断当前市场周期，并给出上下两个关键价格（上方阻力、下方支撑）。
+市场周期只能是这五个之一：极速上涨、极速下跌、上涨通道、下跌通道、震荡区间。
+
+下面的资料和例子都只是参考，不是规则。你可以不照做。
+如果你看到的行情和资料不一样，按你自己的判断来。
+
+只输出一个 JSON，不要任何别的文字：
+{"cycle":"五选一","upper":上方价(数字),"lower":下方价(数字),"reason":"为什么，一两句，说清你参考了什么或为什么没参考"}
+"""
+
+
+def build_plan_prompt(warmup: pd.DataFrame) -> tuple[str, str]:
+    system = PLAN_SYSTEM + "\n\n【全部参考资料（五个周期都在里面，自己判断是哪个）】\n" + all_seed()
+    user = "最近 K 线（0=最新）:\n" + bars_to_text(warmup, C.CONTEXT_BARS)
+    return system, user
+
+
+# ---------- 阶段二：逐根 decide ----------
+
+DECIDE_SYSTEM = """你是价格行为交易分析师，正在逐根 K 线做决策。黄金 M15，日期已隐藏。
+价格已经碰到你标的支撑或阻力区，现在每根新 K 线你都要做一个决策。
+
+你能选的动作（action）只有这些：
+- hold：这一根不动。
+- place_stop：挂突破单（价格突破某价才成交）。
+- place_limit：挂限价单（价格回到某价才成交）。
+- cancel：撤掉当前挂单。
+- modify：改持仓的止损或止盈。
+- close：平掉持仓。
+
+下单死规则（必须遵守）：
+1. 必须给 entry、sl、tp1、tp2 四个价。tp1 可以等于 tp2。
+2. 买单：tp1>entry 且 sl<entry；卖单：tp1<entry 且 sl>entry。
+3. tp1 的盈亏比会被程序锁在 1.0 到 1.5 之间，你不用自己卡，但尽量给合理的止损。
+每个决策都要写 reason（理由）。
+
+下面的资料和过去的例子都只是参考，不是规则。你可以不照做，按你自己对这段行情的判断来。
+在 reason 里写清楚：你参考了什么，或者为什么没参考。
+
+只输出一个 JSON，不要任何别的文字：
+{"action":"上面六选一","side":"buy或sell(下单才填)","entry":数字,"sl":数字,"tp1":数字,"tp2":数字,"cycle":"当前你判断的周期","reason":"理由"}
+不下单的动作(hold/cancel/close)把价格字段填 0。
+"""
+
+
+def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
+                        cards_text: str) -> tuple[str, str]:
+    """每次把全部 seed 资料放进 system，让模型自己判周期。
+    cycle 只用于选经验卡（卡仍按模型上一根报告的周期发）。"""
+    system = DECIDE_SYSTEM + "\n\n【全部参考资料（五个周期都在，自己判断当前是哪个）】\n" + all_seed()
+    parts = []
+    if cards_text:
+        parts.append("【过去的例子，有赢有亏，只说明当时发生了什么，不保证现在也一样】\n" + cards_text)
+    parts.append("【当前持仓/挂单状态】\n" + state_text)
+    parts.append("【最近 K 线（0=最新）】\n" + bars_to_text(ctx, C.CONTEXT_BARS))
+    user = "\n\n".join(parts)
+    return system, user
+
+
+def state_to_text(state) -> str:
+    if state.position is not None:
+        p = state.position
+        return (f"持仓: {p.side} 入场{p.entry:.2f} 止损{p.sl:.2f} "
+                f"tp1={p.tp1:.2f} tp2={p.tp2:.2f} "
+                f"{'(tp1已平半仓,止损在保本)' if p.half_closed else ''}")
+    if state.pending is not None:
+        o = state.pending
+        return (f"挂单: {o.kind} {o.side} 入场{o.entry:.2f} 止损{o.sl:.2f} "
+                f"tp1={o.tp1:.2f} tp2={o.tp2:.2f}")
+    return "空仓，无挂单。"
