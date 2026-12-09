@@ -56,7 +56,9 @@ def extract_cards_from_episode(ep_dict: dict, df: pd.DataFrame) -> list[dict]:
             continue
         j = s["bar_index"]
         ctx = df.iloc[max(0, j - C.CONTEXT_BARS + 1):j + 1]
-        step_cycle = dec.get("cycle") or cycle
+        # 周期强制归到五类之一；AI 自由发挥的名字退回这局的周期
+        raw_cycle = dec.get("cycle") or ""
+        step_cycle = raw_cycle if raw_cycle in C.CYCLES else cycle
         cards.append({
             "card_id": f"{ep_dict['episode_id']}_b{j}",
             "cycle": step_cycle,

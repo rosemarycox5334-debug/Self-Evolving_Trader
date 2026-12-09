@@ -82,6 +82,7 @@ class AIDecider:
         rep_cycle = d.get("cycle", "") or ""
         if rep_cycle in C.CYCLES:
             self.last_cycle = rep_cycle
+        norm_cycle = rep_cycle if rep_cycle in C.CYCLES else cycle
         return BarDecision(
             action=action,
             side=d.get("side", "") or "",
@@ -89,7 +90,7 @@ class AIDecider:
             sl=_f(d.get("sl")),
             tp1=_f(d.get("tp1")),
             tp2=_f(d.get("tp2")),
-            cycle=rep_cycle or cycle,
+            cycle=norm_cycle,
             reason=str(d.get("reason", ""))[:500],
         )
 
