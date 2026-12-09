@@ -8,18 +8,18 @@ from .ai_decider import AIDecider
 
 def run_one(episode_id: str | None = None, seed: int | None = None,
             train_only: bool = True, use_cards: bool = True,
-            write_cards: bool = True, lesson: str = "") -> dict:
+            write_cards: bool = True) -> dict:
     df = D.load_m15()
     rng = random.Random(seed)
     if episode_id is None:
         episode_id = store.next_episode_id()
 
-    # 发卡器：按当根周期发赢3亏3，排除与当前局时间重叠的卡（防偷看答案）。
+    # 发卡器：按当根周期发盈利卡+亏损卡(各最多6,不随机)，排除与当前局时间重叠的卡。
     # 先定开局点，这样发卡排重能用上当前局的真实时间。
     from .engine import pick_start
     i0 = pick_start(df, rng, train_only)
     around_time = int(df["time"].iloc[i0])
-    card_provider = CARDS.make_provider(rng) if use_cards else None
+    card_provider = CARDS.make_provider() if use_cards else None
     ai = AIDecider(card_provider=card_provider, around_time=around_time)
     ep = run_episode(df, ai, episode_id, rng, train_only=train_only, start_index=i0)
 
@@ -33,11 +33,11 @@ def run_one(episode_id: str | None = None, seed: int | None = None,
     }
     path = store.save_episode(ep, meta)
 
-    # 抽卡入库：只有训练期且有结果的局才写卡
+    # 抽卡入库：只有训练期且有结果的局才写卡（save_cards 内会按需触发压缩）
     n_cards = 0
     if write_cards and train_only and ep.result_R is not None:
         ep_dict = store.load_episode(episode_id)
-        new_cards = CARDS.extract_cards_from_episode(ep_dict, df, lesson=lesson)
+        new_cards = CARDS.extract_cards_from_episode(ep_dict, df)
         CARDS.save_cards(new_cards)
         n_cards = len(new_cards)
 
