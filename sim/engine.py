@@ -30,12 +30,14 @@ class BarDecision:
     """逐根决策。action 之一：
     hold（不动）/ place_stop（挂突破单）/ place_limit（挂限价单）/
     cancel（撤单）/ modify（改止损止盈）/ close（平仓）。
+    下单必须给 tp1 和 tp2（tp1 可等于 tp2）；盈亏比由 rules 锁在 [1.0,1.5]。
     """
     action: str
     side: str = ""        # buy / sell（下单时必填）
     entry: float = 0.0
     sl: float = 0.0
-    tp: float = 0.0
+    tp1: float = 0.0
+    tp2: float = 0.0
     reason: str = ""
     cycle: str = ""       # 这一根 AI 判断的周期
 
@@ -53,14 +55,18 @@ class Order:
     side: str             # buy / sell
     entry: float
     sl: float
-    tp: float
+    tp1: float
+    tp2: float
 
 @dataclass
 class Position:
     side: str
     entry: float
     sl: float
-    tp: float
+    tp1: float
+    tp2: float
+    half_closed: bool = False   # tp1 是否已平掉一半
+    realized_R: float = 0.0     # 已平部分贡献的 R（半仓口径）
 
 
 @dataclass
@@ -112,47 +118,77 @@ def _fill_pending(order: Order, bar) -> bool:
 
 
 def _exit_hit(pos: Position, bar, bar_time: int):
-    """持仓在这根 K 线是否触及止损或止盈。
-    返回 (exit_price, outcome) 或 None。
-    同一根同时触及时，用 tick 判断谁先到。"""
+    """处理持仓在这根 K 线的出场推进，支持半仓 tp1 + tp2。
+    返回 (done, exit_price_for_log, outcome)：
+      done=True 表示整单已出场；done=False 表示还有半仓在场（已平 tp1）。
+    """
     lo, hi = bar["low"], bar["high"]
-    if pos.side == "buy":
-        hit_sl = lo <= pos.sl
-        hit_tp = hi >= pos.tp
-    else:
-        hit_sl = hi >= pos.sl
-        hit_tp = lo <= pos.tp
 
-    if hit_sl and hit_tp:
-        first = _which_first_by_tick(pos, bar_time)
+    def touched(price):
+        return lo <= price <= hi
+
+    # 未平半仓前：可能本根同时碰 sl 和 tp1
+    if not pos.half_closed:
+        hit_sl = (lo <= pos.sl) if pos.side == "buy" else (hi >= pos.sl)
+        hit_tp1 = (hi >= pos.tp1) if pos.side == "buy" else (lo <= pos.tp1)
+        if hit_sl and hit_tp1:
+            first = _which_first(pos, bar_time, pos.sl, pos.tp1)
+            if first == "sl":
+                return True, pos.sl, "止损"
+            # tp1 先到：平半仓，继续看剩半仓
+            _do_half_tp1(pos)
+        elif hit_sl:
+            return True, pos.sl, "止损"
+        elif hit_tp1:
+            _do_half_tp1(pos)
+        else:
+            return False, None, ""
+
+    # 已平半仓（或本根刚平）：剩半仓看 tp2 与保本止损(=entry)
+    be = pos.entry
+    hit_be = (lo <= be) if pos.side == "buy" else (hi >= be)
+    hit_tp2 = (hi >= pos.tp2) if pos.side == "buy" else (lo <= pos.tp2)
+    if pos.tp2 == pos.tp1:
+        # tp2 等于 tp1：剩半仓也在 tp1 出，本根若已到 tp1 直接全平
+        return True, pos.tp2, "止盈"
+    if hit_be and hit_tp2:
+        first = _which_first(pos, bar_time, be, pos.tp2)
         if first == "sl":
-            return pos.sl, "止损"
-        return pos.tp, "止盈"
-    if hit_sl:
-        return pos.sl, "止损"
-    if hit_tp:
-        return pos.tp, "止盈"
-    return None
+            return True, be, "保本"
+        return True, pos.tp2, "止盈"
+    if hit_tp2:
+        return True, pos.tp2, "止盈"
+    if hit_be:
+        return True, be, "保本"
+    return False, None, ""
 
 
-def _which_first_by_tick(pos: Position, bar_time: int) -> str:
-    """同根 K 线同时触及止损止盈，用 tick 找先碰到的那个。缺 tick 时保守按止损先。"""
+def _do_half_tp1(pos: Position):
+    """tp1 平半仓：记 0.5 * rr1 的 R，止损移到保本。"""
+    risk = abs(pos.entry - pos.sl)
+    rr1 = abs(pos.tp1 - pos.entry) / risk if risk > 0 else 0.0
+    pos.realized_R += 0.5 * rr1
+    pos.half_closed = True
+    pos.sl = pos.entry  # 保本
+
+
+def _which_first(pos: Position, bar_time: int, sl_price: float, tp_price: float) -> str:
+    """同根 K 线同时触及两价，用 tick 找先到的。缺 tick 保守按 sl 先。"""
     if not C.USE_TICK_FOR_SAME_BAR:
         return "sl"
     seg = D.ticks_in_bar(bar_time)
     if seg is None:
         return "sl"
-    px = seg["bid"].values  # 不含点差，bid/ask 近似，取 bid
-    for p in px:
+    for p in seg["bid"].values:
         if pos.side == "buy":
-            if p <= pos.sl:
+            if p <= sl_price:
                 return "sl"
-            if p >= pos.tp:
+            if p >= tp_price:
                 return "tp"
         else:
-            if p >= pos.sl:
+            if p >= sl_price:
                 return "sl"
-            if p <= pos.tp:
+            if p <= tp_price:
                 return "tp"
     return "sl"
 
@@ -208,22 +244,22 @@ def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
                     return ep
                 continue
 
-        # 先判已有持仓是否止损止盈（持仓在本根之前就已存在，本根极值可判）
+        # 先判已有持仓是否出场（持仓本根之前已存在，本根极值可判）
         if state.position is not None:
-            hit = _exit_hit(state.position, bar, bar_time)
-            if hit is not None:
-                exit_px, outcome = hit
-                ep.result_R = _r_value(state.position, exit_px, state.risk)
+            done, exit_px, outcome = _exit_hit(state.position, bar, bar_time)
+            if done:
+                ep.result_R = _final_R(state.position, exit_px, state.risk, outcome)
                 ep.outcome = outcome
                 ep.steps.append(_snap(j, bar, state, BarDecision("auto_exit"),
-                                      extra={"exit": exit_px, "outcome": outcome}))
+                                      extra={"exit": exit_px, "outcome": outcome,
+                                             "half_closed": state.position.half_closed}))
                 return ep
 
-        # 再判挂单是否成交。成交发生在本根内，本根极值不能再用来判出场
-        # （避免偷看成交后同根走势）；从下一根起才检查出场。
+        # 再判挂单是否成交。成交发生在本根内，不用本根极值判出场，
+        # 从下一根起才检查出场（避免偷看成交后同根走势）。
         if state.position is None and state.pending is not None and _fill_pending(state.pending, bar):
             o = state.pending
-            state.position = Position(o.side, o.entry, o.sl, o.tp)
+            state.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2)
             state.risk = abs(o.entry - o.sl)
             state.pending = None
             ep.steps.append(_snap(j, bar, state, BarDecision("filled"),
@@ -240,7 +276,7 @@ def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
     if state.position is not None:
         last = df.iloc[i0 + C.MAX_BARS - 1]
         exit_px = float(last["close"])
-        ep.result_R = _r_value(state.position, exit_px, state.risk)
+        ep.result_R = _final_R(state.position, exit_px, state.risk, "超时平仓")
         ep.outcome = "超时平仓"
     else:
         ep.outcome = "未成交超时"
@@ -248,30 +284,51 @@ def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
 
 
 def _apply_decision(dec: BarDecision, state: EpisodeState):
+    from . import rules
     a = dec.action
-    if a == "place_stop" and state.position is None:
-        state.pending = Order("stop", dec.side, dec.entry, dec.sl, dec.tp)
-    elif a == "place_limit" and state.position is None:
-        state.pending = Order("limit", dec.side, dec.entry, dec.sl, dec.tp)
+    if a in ("place_stop", "place_limit") and state.position is None:
+        try:
+            sl, tp1, tp2 = rules.enforce(dec.side, dec.entry, dec.sl, dec.tp1, dec.tp2)
+        except rules.RuleError:
+            return  # 非法下单 -> 当作不动
+        dec.sl, dec.tp1, dec.tp2 = sl, tp1, tp2  # 回写，便于落盘记录修正后的值
+        kind = "stop" if a == "place_stop" else "limit"
+        state.pending = Order(kind, dec.side, dec.entry, sl, tp1, tp2)
     elif a == "cancel":
         state.pending = None
     elif a == "modify" and state.position is not None:
-        if dec.sl:
-            state.position.sl = dec.sl
-        if dec.tp:
-            state.position.tp = dec.tp
-    elif a == "close" and state.position is not None:
-        # 平仓在引擎外无价，用下一根开盘近似；这里标记，实际出场在 run 循环更合适
-        pass
-    # hold: 什么都不做
+        # 改止损止盈也要过规则（未平半仓时）
+        p = state.position
+        if not p.half_closed:
+            new_sl = dec.sl or p.sl
+            new_tp1 = dec.tp1 or p.tp1
+            new_tp2 = dec.tp2 or p.tp2
+            try:
+                from . import rules as _r
+                sl, tp1, tp2 = _r.enforce(p.side, p.entry, new_sl, new_tp1, new_tp2)
+                p.sl, p.tp1, p.tp2 = sl, tp1, tp2
+            except rules.RuleError:
+                pass
+    # close / hold: close 的即时平仓先不支持（用 auto_exit 出场），hold 不动
 
 
-def _r_value(pos: Position, exit_px: float, risk: float) -> float:
+def _final_R(pos: Position, exit_px: float, risk: float, outcome: str) -> float:
+    """总 R。半仓口径：
+    - 未平半仓就止损/保本出场：全仓按 exit_px 算。
+    - 已平半仓（tp1 命中）：realized_R(0.5*rr1) + 剩半仓 0.5 * 剩仓 R。
+    """
     if risk <= 0:
         return 0.0
-    if pos.side == "buy":
-        return (exit_px - pos.entry) / risk
-    return (pos.entry - exit_px) / risk
+
+    def leg_R(px):
+        if pos.side == "buy":
+            return (px - pos.entry) / risk
+        return (pos.entry - px) / risk
+
+    if not pos.half_closed:
+        return leg_R(exit_px)
+    # 已平半仓：前半仓已记 realized_R；剩半仓按 exit_px
+    return pos.realized_R + 0.5 * leg_R(exit_px)
 
 
 def _snap(j, bar, state, dec: BarDecision, extra=None):

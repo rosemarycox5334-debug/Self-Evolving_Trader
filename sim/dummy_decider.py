@@ -30,13 +30,17 @@ class DummyDecider:
         # 靠近近期低点 -> 买入突破单；靠近近期高点 -> 卖出突破单
         if close - recent_lo < (recent_hi - recent_lo) * 0.35:
             entry = recent_lo + atr
+            sl = recent_lo - atr
+            risk = entry - sl
             return BarDecision("place_stop", side="buy", entry=entry,
-                               sl=recent_lo - atr, tp=entry + 3 * atr,
+                               sl=sl, tp1=entry + 1.3 * risk, tp2=entry + 3 * risk,
                                reason="近期低点上方挂买入突破单", cycle="震荡区间")
         if recent_hi - close < (recent_hi - recent_lo) * 0.35:
             entry = recent_hi - atr
+            sl = recent_hi + atr
+            risk = sl - entry
             return BarDecision("place_stop", side="sell", entry=entry,
-                               sl=recent_hi + atr, tp=entry - 3 * atr,
+                               sl=sl, tp1=entry - 1.3 * risk, tp2=entry - 3 * risk,
                                reason="近期高点下方挂卖出突破单", cycle="震荡区间")
         return BarDecision("hold", reason="区间中部不动")
 
