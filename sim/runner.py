@@ -46,11 +46,52 @@ def run_one(episode_id: str | None = None, seed: int | None = None,
             "calls": ai.usage["calls"], "new_cards": n_cards}
 
 
+def run_batch_parallel(n: int, base_seed: int = 1000, max_workers: int = 6,
+                       train_only: bool = True) -> list[dict]:
+    """并行跑 n 局。每局独立随机种子与 ep 号；写 CSV/卡已在底层加锁。
+    注意：并行时前面局的卡来不及给后面局用（都几乎同时开始，开始时卡库为准）。
+    用于快速积累数据。要观察进化效果请用串行。"""
+    import concurrent.futures as cf
+    store.ensure_dirs()
+    D.load_m15(); D.load_h1()   # 主线程预热缓存，避免并发初始化竞争
+    # 预先一次性分配 ep 号，避免并发取号重复
+    start = int(store.next_episode_id().split("_")[1])
+    ids = [f"ep_{start + k:04d}" for k in range(n)]
+
+    results = []
+    def _task(k):
+        return run_one(episode_id=ids[k], seed=base_seed + k, train_only=train_only)
+
+    with cf.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = {ex.submit(_task, k): k for k in range(n)}
+        for fut in cf.as_completed(futs):
+            k = futs[fut]
+            try:
+                r = fut.result()
+                results.append(r)
+                print(f"[完成] {r['episode_id']} {r['cycle']} {r['outcome']} "
+                      f"R={r['R']} calls={r['calls']} newcards={r['new_cards']}", flush=True)
+            except Exception as e:
+                print(f"[出错] {ids[k]}: {e}", flush=True)
+    return results
+
+
 if __name__ == "__main__":
     import sys
-    n = int(sys.argv[1]) if len(sys.argv) > 1 else 1
-    base_seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
-    for k in range(n):
-        r = run_one(seed=base_seed + k, train_only=True)
-        print(f"{r['episode_id']}  {r['cycle']}  {r['outcome']}  R={r['R']}  "
-              f"calls={r['calls']}  -> {r['path']}")
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    parallel = "--parallel" in sys.argv
+    n = int(args[0]) if len(args) > 0 else 1
+    base_seed = int(args[1]) if len(args) > 1 else 1000
+    if parallel:
+        rs = run_batch_parallel(n, base_seed)
+        rs_valid = [r for r in rs if r["R"] is not None]
+        print(f"\n=== 并行 {n} 局完成 ===")
+        import statistics as st
+        if rs_valid:
+            print(f"有结果 {len(rs_valid)} 局  平均R {st.mean([r['R'] for r in rs_valid]):.3f}  "
+                  f"赢 {sum(1 for r in rs_valid if r['R']>0)}  亏 {sum(1 for r in rs_valid if r['R']<0)}")
+    else:
+        for k in range(n):
+            r = run_one(seed=base_seed + k, train_only=True)
+            print(f"{r['episode_id']}  {r['cycle']}  {r['outcome']}  R={r['R']}  "
+                  f"calls={r['calls']}  -> {r['path']}")

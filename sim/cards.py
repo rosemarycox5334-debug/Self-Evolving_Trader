@@ -9,9 +9,12 @@
 from __future__ import annotations
 import json
 import random
+import threading
 from pathlib import Path
 import pandas as pd
 from . import config as C, data as D, llm
+
+_cards_lock = threading.RLock()
 
 
 def _safe_cycle(cycle: str) -> str:
@@ -118,14 +121,15 @@ def load_cards(cycle: str) -> list[dict]:
 
 
 def save_cards(cards: list[dict]):
-    """按周期追加写入，然后检查是否需要压缩。"""
+    """按周期追加写入，然后检查是否需要压缩。并发安全(加锁)。"""
     C.CARDS_DIR.mkdir(parents=True, exist_ok=True)
     by_cycle: dict[str, list] = {}
     for c in cards:
         by_cycle.setdefault(c["cycle"], []).append(c)
-    for cycle, cs in by_cycle.items():
-        _append(_card_file(cycle), cs)
-        maybe_compress(cycle)
+    with _cards_lock:
+        for cycle, cs in by_cycle.items():
+            _append(_card_file(cycle), cs)
+            maybe_compress(cycle)
 
 
 # ---------- 压缩（思路 B：让 AI 选）----------

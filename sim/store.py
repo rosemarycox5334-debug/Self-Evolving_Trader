@@ -9,9 +9,12 @@ import csv
 import dataclasses
 import datetime as dt
 import json
+import threading
 from pathlib import Path
 from . import config as C
 from .engine import Episode
+
+_csv_lock = threading.Lock()
 
 
 def ensure_dirs():
@@ -70,11 +73,13 @@ def append_csv(ep: Episode, extra_meta: dict | None = None):
         "calls": extra_meta.get("calls", ""),
     }
     new_file = not C.EPISODES_CSV.exists()
-    with C.EPISODES_CSV.open("a", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
-        if new_file:
-            w.writeheader()
-        w.writerow(row)
+    with _csv_lock:
+        new_file = not C.EPISODES_CSV.exists()
+        with C.EPISODES_CSV.open("a", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+            if new_file:
+                w.writeheader()
+            w.writerow(row)
 
 
 def load_episode(episode_id: str) -> dict:
