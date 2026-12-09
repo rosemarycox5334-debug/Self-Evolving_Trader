@@ -55,7 +55,14 @@ def _chart_data(df, ep) -> dict:
     from . import data as D, config as C
     i0 = ep.start_index
     lo = max(0, i0 - C.WARMUP_BARS)
-    hi = min(len(df), i0 + len(ep.steps) + 2)
+    # 用最后一个带 bar_index 的 step 来定右边界，保证覆盖整局实际走到的最远 K 线
+    # （steps 里有 init_zone/rezone 事件行，且碰区间前的空等根不进 steps，
+    #  所以不能用 i0+len(steps)，会截断尾部导致当前 bar 找不到、H1 对齐失败）
+    max_bi = i0
+    for s in ep.steps:
+        if isinstance(s, dict) and "bar_index" in s:
+            max_bi = max(max_bi, int(s["bar_index"]))
+    hi = min(len(df), max_bi + 3)
     m15 = df.iloc[lo:hi]
     def pack(r, idx):
         v = lambda x: (None if (x is None or (isinstance(x, float) and math.isnan(x))) else round(float(x), 3))
