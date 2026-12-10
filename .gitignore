@@ -21,3 +21,5 @@ viz/ep_*.json
 # 实盘运行产物
 episodes_live/
 knowledge/cards_live/
+knowledge/cards/compressed_out/
+viz/index.json
