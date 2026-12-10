@@ -63,6 +63,8 @@ WARMUP_BARS = 200               # AI 开局先看多少根（给出上下价和�
 MAX_BARS = 80                   # 碰到区间后，一局最多走多少根
 ATR_PERIOD = 14
 ATR_MULT = 0.5                  # 区间宽度 = 上/下价 ± ATR_MULT * ATR（用户定：0.5 个 ATR）
+MIN_TP1_ATR = 2.0               # TP1 距入场至少这么多个 ATR；不够则打回让 AI 重选
+MAX_TP1_RETRY = 2               # TP1 不够时最多重试几次；仍不够则保持 AI 的决策
 ZONE_LEAVE_ATR = 1.0            # 价格离区间超过这么多 ATR 且无单无仓 -> 结束
 CONTEXT_BARS = 100              # 每次决策给 AI 看的 M15 K 线根数（也是经验卡里存的根数）
 H1_CONTEXT_BARS = 80            # 每次决策给 AI 看多少根"已收盘"的 H1（大周期，防未来函数）

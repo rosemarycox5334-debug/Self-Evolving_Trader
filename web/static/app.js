@@ -201,32 +201,10 @@
   }
 
   let selInit = false;
-  function initSelects(s) {
-    if (selInit || !s.presets) return;
-    selInit = true;
-    const sym = $("symSel"), tf = $("tfSel");
-    sym.innerHTML = s.presets.map(x => `<option value="${x}">${x}</option>`).join("");
-    if (!s.presets.includes(s.symbol)) sym.insertAdjacentHTML("afterbegin", `<option value="${s.symbol}">${s.symbol}</option>`);
-    sym.value = s.symbol;
-    tf.innerHTML = s.intervals.map(x => `<option value="${x}">${x}</option>`).join("");
-    tf.value = s.interval;
-    const doSwitch = async () => {
-      try {
-        const r = await (await fetch("/api/switch", { method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ symbol: sym.value, interval: tf.value }) })).json();
-        if (!r.ok) { toast(r.error || "切换失败"); return; }
-        firstLoad = true; lastM15Len = 0; lastM15T = 0; tlSig = "";
-        pane.querySelectorAll(".seg").forEach(x => x.remove()); segs.clear();
-        toast(`切换到 ${r.symbol} ${r.interval}`);
-      } catch { toast("切换失败"); }
-    };
-    sym.onchange = doSwitch; tf.onchange = doSwitch;
-  }
-
+  let selInit = false;
   function renderTop(s) {
-    initSelects(s);
-    if ($("symSel").value !== s.symbol) $("symSel").value = s.symbol;
-    if ($("tfSel").value !== s.interval) $("tfSel").value = s.interval;
+    $("symName").textContent = s.symbol;
+    $("tfChip").textContent = s.interval || "";
     $("hiTf").textContent = s.high_interval ? " · 大周期 " + s.high_interval : "";
     const pe = $("price");
     if (s.price != null) {
@@ -525,6 +503,72 @@
     $("summaryText").textContent = t;
   }
 
+  /* ---------------- 设置页 ---------------- */
+  let cfgLoaded = false, CFG = {};
+  async function loadSettings() {
+    try { CFG = await (await fetch("/api/config", { cache: "no-store" })).json(); } catch { return; }
+    const sa = CFG.sources.map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
+    const sy = CFG.presets.map(x => `<option value="${x}">${x}</option>`).join("")
+      + (CFG.presets.includes(CFG.symbol) ? "" : `<option value="${CFG.symbol}">${CFG.symbol}</option>`);
+    const iv = CFG.intervals.map(x => `<option value="${x}">${x}</option>`).join("");
+    $("tab-settings").innerHTML = `
+      <div class="card"><div class="card-h"><span class="card-t">SOURCE · 数据源</span></div>
+        <div class="set-row"><label>数据源</label><select class="sel w" id="setSource" disabled>${sa}</select></div>
+        <div class="set-hint">目前支持币安 U 本位永续；更多数据源以后再加。</div></div>
+
+      <div class="card"><div class="card-h"><span class="card-t">MARKET · 品种与周期</span></div>
+        <div class="set-row"><label>品种</label><select class="sel w" id="setSym">${sy}</select></div>
+        <div class="set-row"><label>当前周期</label><select class="sel w" id="setTf">${iv}</select></div>
+        <div class="set-row"><label>大周期</label><span class="set-val" id="setHigh">${CFG.high_interval}（自动）</span></div>
+        <div class="set-hint">切换品种或周期会结束当前这一局、用新行情重新开局。</div></div>
+
+      <div class="card"><div class="card-h"><span class="card-t">RULES · 规则参数</span></div>
+        <div class="set-row"><label>TP1 最小盈利</label>
+          <div class="stepper"><button data-f="min_tp1_atr" data-d="-0.5">−</button>
+          <b id="vMinTp1">${CFG.min_tp1_atr}</b><span>ATR</span>
+          <button data-f="min_tp1_atr" data-d="0.5">+</button></div></div>
+        <div class="set-hint">AI 给的 TP1 不到这么多 ATR，程序打回让它重挑，最多 ${CFG.min_tp1_retry} 次。</div>
+        <div class="set-row"><label>区间宽度</label>
+          <div class="stepper"><button data-f="atr_mult" data-d="-0.25">−</button>
+          <b id="vAtr">${CFG.atr_mult}</b><span>ATR</span>
+          <button data-f="atr_mult" data-d="0.25">+</button></div></div>
+        <div class="set-hint">支撑/阻力各上下加减这么多 ATR 形成区间带。</div>
+        <div class="set-row"><label>每侧发卡</label>
+          <div class="stepper"><button data-f="cards_per_side" data-d="-5">−</button>
+          <b id="vCards">${CFG.cards_per_side}</b><span>张</span>
+          <button data-f="cards_per_side" data-d="5">+</button></div></div>
+        <div class="set-hint">每次决策给 AI 看多少张盈利卡 + 多少张亏损卡。</div></div>
+
+      <details class="blk"><summary>查看最近一次发给 AI 的内容</summary>
+        <div style="padding:8px"><button class="icon-btn" id="traceBtn2">
+          <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v5h-5"/></svg>加载</button>
+          <div id="traceBody" class="muted small" style="margin-top:8px">点"加载"查看</div></div>
+      </details>`;
+
+    $("setSym").value = CFG.symbol; $("setTf").value = CFG.interval;
+    const applyMarket = async () => {
+      const r = await postCfg({ symbol: $("setSym").value, interval: $("setTf").value });
+      if (r) { $("setHigh").textContent = r.config.high_interval + "（自动）"; firstLoad = true; lastM15Len = 0; tlSig = ""; pane.querySelectorAll(".seg").forEach(x => x.remove()); segs.clear(); }
+    };
+    $("setSym").onchange = applyMarket; $("setTf").onchange = applyMarket;
+    $("tab-settings").querySelectorAll(".stepper button").forEach(b => b.onclick = async () => {
+      const f = b.dataset.f, d = parseFloat(b.dataset.d);
+      const cur = Number(CFG[f]) + d;
+      const r = await postCfg({ [f]: cur });
+      if (r) { CFG = r.config; const el = { min_tp1_atr: "vMinTp1", atr_mult: "vAtr", cards_per_side: "vCards" }[f]; if (el) $(el).textContent = CFG[f]; }
+    });
+    $("traceBtn2").onclick = loadTrace;
+    cfgLoaded = true;
+  }
+  async function postCfg(body) {
+    try {
+      const r = await (await fetch("/api/config", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json();
+      if (!r.ok) { toast(r.error || "设置失败"); return null; }
+      toast("已更新：" + (r.changed || []).join("、"));
+      return r;
+    } catch { toast("设置失败"); return null; }
+  }
+
   async function loadTrace() {
     $("traceBody").innerHTML = `<div class="muted small">加载中…</div>`;
     let t;
@@ -554,9 +598,10 @@
     tabs.forEach(x => x.classList.toggle("active", x === b));
     $("tabThumb").style.transform = `translateX(${tabs.indexOf(b) * 100}%)`;
     document.querySelectorAll(".tab-page").forEach(x => x.classList.toggle("active", x.id === "tab-" + b.dataset.tab));
-    if (b.dataset.tab === "full") loadTrace();
+    if (b.dataset.tab === "settings") loadSettings();
   });
-  $("traceBtn").onclick = loadTrace;
+  // 顶栏下拉与设置页同步
+  async function reloadIfSettings() { if ($("tab-settings").classList.contains("active")) loadSettings(); }
   $("sideBtn").onclick = () => $("main").classList.toggle("no-side");
   $("h1Btn").onclick = () => $("h1Panel").classList.toggle("folded");
   $("fitBtn").onclick = () => m15.timeScale().scrollToRealTime();

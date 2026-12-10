@@ -121,6 +121,7 @@ DECIDE_SYSTEM = """你是价格行为交易分析师，正在逐根 K 线做决�
 1. 必须给 entry、sl、tp1、tp2 四个价。tp1 可以等于 tp2。
 2. 买单：tp1>entry 且 sl<entry；卖单：tp1<entry 且 sl>entry。
 3. tp1 的盈亏比会被程序锁在 1.0 到 1.5 之间，你不用自己卡。
+4. TP1 距入场至少要 {MIN_TP1_ATR} 个 ATR（别太近）；不够程序会打回让你重挑更远的 TP1。
 
 止损止盈怎么放（按 K 线结构，不要剥头皮）：
 - 止损放在"结构位"：信号棒的另一侧、最近的摆动高/低点之外、或关键支撑阻力之外，让价格有正常波动的空间。
@@ -146,6 +147,7 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
     cycle 只用于选经验卡（卡仍按模型上一根报告的周期发）。"""
     base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
     system = (DECIDE_SYSTEM.replace("H1", high).replace("M15", base)
+              .replace("{MIN_TP1_ATR}", f"{C.MIN_TP1_ATR:g}")
               + "\n\n【全部参考资料（五个周期都在，自己判断当前是哪个）】\n" + all_seed())
     parts = []
     if cards_text:

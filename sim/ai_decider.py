@@ -85,33 +85,51 @@ class AIDecider:
 
     def decide(self, ctx: pd.DataFrame, state: EpisodeState) -> BarDecision:
         # 用上一根模型报告的周期选 seed 和卡（第一根用开局 plan 的周期）。
-        # 这样不需要为选周期多调一次模型。
         cycle = self.last_cycle
         cards_text = ""
         if self.card_provider is not None:
             cards_text = self.card_provider(cycle, self.around_time) or ""
         state_text = P.state_to_text(state)
         system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text)
-        d = None
-        raw = ""
-        for attempt in range(2):  # 偶发空输出 -> 重试一次
-            txt, usage = self._chat(system, user, self.mtd, "decide")
-            self._acc(usage)
-            raw = txt
-            try:
-                d = llm.extract_json(txt)
-                break
-            except ValueError:
-                continue
-        # 记回放数据：这步发给 AI 的全文 + 经验卡 + 原始输出
-        self.last_trace = {"phase": "decide", "system": system, "user": user,
+        # 当前 ATR，用来量 TP1 够不够 MIN_TP1_ATR
+        atr = 0.0
+        try:
+            atr = float(ctx["atr"].iloc[-1])
+        except Exception:
+            atr = 0.0
+
+        d, raw = self._ask_json(system, user, self.mtd, "decide")
+        # TP1 最小 ATR 校验：不够就把实情打回去，让 AI 重挑 tp1
+        extra_user = user
+        if d is not None and atr > 0:
+            for _ in range(C.MAX_TP1_RETRY):
+                a = d.get("action")
+                if a not in ("place_stop", "place_limit"):
+                    break
+                entry, tp1 = _f(d.get("entry")), _f(d.get("tp1"))
+                if not entry or not tp1:
+                    break
+                tp1_atr = abs(tp1 - entry) / atr
+                if tp1_atr >= C.MIN_TP1_ATR:
+                    break
+                need = C.MIN_TP1_ATR
+                extra_user = (extra_user +
+                    f"\n\n【重挑 TP1】你上次给的 TP1={tp1}，离入场只有 {tp1_atr:.2f} 个 ATR，"
+                    f"不够。规则要求 TP1 距入场至少 {need} 个 ATR（当前 ATR≈{atr:.2f}，"
+                    f"即至少 {need * atr:.2f} 点）。请把 TP1 放到更远的结构目标重做这次决策，"
+                    f"其它字段照常，只输出 JSON。")
+                d2, raw2 = self._ask_json(system, extra_user, self.mtd, "decide")
+                if d2 is None:
+                    break
+                d, raw = d2, raw2
+
+        self.last_trace = {"phase": "decide", "system": system, "user": extra_user,
                            "cards_text": cards_text, "raw_output": raw}
         if d is None:
             return BarDecision("hold", reason="模型两次无JSON，保守不动")
         action = d.get("action", "hold")
         if action not in ("hold", "place_stop", "place_limit", "cancel", "modify", "close"):
             action = "hold"
-        # 记下模型本根报告的周期，供下一根选 seed/卡
         rep_cycle = d.get("cycle", "") or ""
         if rep_cycle in C.CYCLES:
             self.last_cycle = rep_cycle
@@ -126,6 +144,20 @@ class AIDecider:
             cycle=norm_cycle,
             reason=str(d.get("reason", ""))[:500],
         )
+
+    def _ask_json(self, system, user, max_tokens, phase):
+        """调一次模型，取 JSON；偶发空输出重试一次。返回 (dict|None, 原始文本)。"""
+        d, raw = None, ""
+        for _ in range(2):
+            txt, usage = self._chat(system, user, max_tokens, phase)
+            self._acc(usage)
+            raw = txt
+            try:
+                d = llm.extract_json(txt)
+                break
+            except ValueError:
+                continue
+        return d, raw
 
 
 def _f(v):

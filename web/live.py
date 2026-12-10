@@ -270,6 +270,34 @@ class LiveEngine:
         self.queue.clear()
 
     # ---------------- 切换品种 / 周期 ----------------
+    def get_config(self) -> dict:
+        return {
+            "symbol": self.symbol, "interval": self.interval, "high_interval": self.high_interval,
+            "presets": C.PRESET_SYMBOLS, "intervals": list(C.TF_PAIR.keys()),
+            "source": "binance", "sources": [["binance", "币安 U 本位永续"]],
+            "atr_mult": C.ATR_MULT, "min_tp1_atr": C.MIN_TP1_ATR,
+            "cards_per_side": C.CARDS_PER_SIDE, "min_tp1_retry": C.MAX_TP1_RETRY,
+        }
+
+    def set_config(self, body: dict) -> dict:
+        changed = []
+        try:
+            if "atr_mult" in body:
+                C.ATR_MULT = max(0.1, min(3.0, float(body["atr_mult"]))); changed.append("区间ATR")
+            if "min_tp1_atr" in body:
+                C.MIN_TP1_ATR = max(0.0, min(10.0, float(body["min_tp1_atr"]))); changed.append("TP1最小ATR")
+            if "cards_per_side" in body:
+                C.CARDS_PER_SIDE = max(1, min(60, int(body["cards_per_side"]))); changed.append("发卡数")
+        except (TypeError, ValueError) as e:
+            return {"ok": False, "error": f"参数错误：{e}"}
+        # 品种/周期切换走 request_switch（会作废当前局重开）
+        if body.get("symbol") or body.get("interval"):
+            r = self.request_switch(body.get("symbol"), body.get("interval"))
+            if not r.get("ok"):
+                return r
+            changed.append("品种/周期")
+        return {"ok": True, "changed": changed, "config": self.get_config()}
+
     def request_switch(self, symbol: str | None, interval: str | None) -> dict:
         sym = (symbol or self.symbol).upper().strip()
         iv = interval or self.interval

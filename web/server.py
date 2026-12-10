@@ -65,6 +65,17 @@ async def api_switch(req: Request):
     return JSONResponse(engine.request_switch(body.get("symbol"), body.get("interval")))
 
 
+@app.get("/api/config")
+def api_config():
+    return JSONResponse(engine.get_config())
+
+
+@app.post("/api/config")
+async def api_set_config(req: Request):
+    body = await req.json()
+    return JSONResponse(engine.set_config(body))
+
+
 @app.get("/api/stream")
 def api_stream():
     """AI 实时分析：SSE 流式推送（思考 + 正文增量）。"""
