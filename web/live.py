@@ -17,6 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 from sim import config as C, data as D, cards as CARDS, labels as LAB
+from sim import llm as LLM
 from sim.engine import EpisodeRunner
 from sim.ai_decider import AIDecider
 from sim.runner import _chart_data
@@ -277,6 +278,7 @@ class LiveEngine:
             "source": "binance", "sources": [["binance", "币安 U 本位永续"]],
             "atr_mult": C.ATR_MULT, "min_tp1_atr": C.MIN_TP1_ATR,
             "cards_per_side": C.CARDS_PER_SIDE, "min_tp1_retry": C.MAX_TP1_RETRY,
+            "model": LLM.model_config(),
         }
 
     def set_config(self, body: dict) -> dict:
@@ -290,6 +292,11 @@ class LiveEngine:
                 C.CARDS_PER_SIDE = max(1, min(60, int(body["cards_per_side"]))); changed.append("发卡数")
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": f"参数错误：{e}"}
+        # 模型 base/model/key（key 留空=不改）
+        m = body.get("model")
+        if isinstance(m, dict) and ("base" in m or "model" in m or "key" in m):
+            LLM.set_overrides(base=m.get("base"), model=m.get("model"), key=m.get("key"))
+            changed.append("模型")
         # 品种/周期切换走 request_switch（会作废当前局重开）
         if body.get("symbol") or body.get("interval"):
             r = self.request_switch(body.get("symbol"), body.get("interval"))

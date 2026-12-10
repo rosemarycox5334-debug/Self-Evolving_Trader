@@ -1,7 +1,8 @@
 """调用 command_code 网关的 DeepSeek。只负责发请求、取 JSON。
 
-key 读取顺序：环境变量 CC_KEY > D:\\cl\\commandcode_key.txt。
-不硬编码 key，不提交 key。
+key 读取顺序：运行时覆盖(设置页) > 环境变量 CC_KEY > D:\\cl\\commandcode_key.txt。
+base/model 同理：运行时覆盖 > 默认。
+不硬编码 key，不提交 key。运行时覆盖存在本地 .model_cfg.json（已 gitignore）。
 """
 from __future__ import annotations
 import json
@@ -14,12 +15,91 @@ BASE = "https://api.commandcode.ai/provider/v1"
 MODEL = "deepseek/deepseek-v4.1-flash"
 _KEY_FILE = Path(r"D:\cl\commandcode_key.txt")
 
+# 运行时覆盖（来自设置页），空串/None 表示用默认。
+_CFG_FILE = Path(__file__).resolve().parent.parent / "web" / ".model_cfg.json"
+OVERRIDE_BASE: str = ""
+OVERRIDE_MODEL: str = ""
+OVERRIDE_KEY: str = ""
 
-def _key() -> str:
+
+def _load_overrides() -> None:
+    """启动时从本地文件载入用户填的 base/model/key。"""
+    global OVERRIDE_BASE, OVERRIDE_MODEL, OVERRIDE_KEY
+    try:
+        d = json.loads(_CFG_FILE.read_text(encoding="utf-8"))
+        OVERRIDE_BASE = (d.get("base") or "").strip()
+        OVERRIDE_MODEL = (d.get("model") or "").strip()
+        OVERRIDE_KEY = (d.get("key") or "").strip()
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+
+
+def set_overrides(base: str | None = None, model: str | None = None,
+                  key: str | None = None) -> None:
+    """设置页写入。key 传空串=不改（保留原 key）；base/model 传空串=清空用默认。"""
+    global OVERRIDE_BASE, OVERRIDE_MODEL, OVERRIDE_KEY
+    if base is not None:
+        OVERRIDE_BASE = base.strip()
+    if model is not None:
+        OVERRIDE_MODEL = model.strip()
+    if key is not None and key.strip():   # 留空=不改 key
+        OVERRIDE_KEY = key.strip()
+    _CFG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _CFG_FILE.write_text(json.dumps(
+        {"base": OVERRIDE_BASE, "model": OVERRIDE_MODEL, "key": OVERRIDE_KEY},
+        ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _mask(k: str) -> str:
+    """脱敏回显：sk-abcd...wxyz -> sk-****wxyz。"""
+    if not k:
+        return ""
+    if len(k) <= 8:
+        return "****"
+    return k[:3] + "****" + k[-4:]
+
+
+def _key_default() -> str:
     k = os.environ.get("CC_KEY")
     if k:
         return k.strip()
     return _KEY_FILE.read_text(encoding="utf-8").strip()
+
+
+def _default_key_silent() -> str:
+    """只用于脱敏回显：读默认 key，读不到返回空串，不抛。"""
+    try:
+        return _key_default()
+    except Exception:
+        return ""
+
+
+def model_config() -> dict:
+    """给设置页读：base/model 明文，key 脱敏。is_custom 指明是否在用自定义。"""
+    return {
+        "base": OVERRIDE_BASE or BASE,
+        "model": OVERRIDE_MODEL or MODEL,
+        "key_mask": _mask(OVERRIDE_KEY) if OVERRIDE_KEY else _mask(_default_key_silent()),
+        "has_key": bool(OVERRIDE_KEY or _default_key_silent()),
+        "is_custom": bool(OVERRIDE_BASE or OVERRIDE_MODEL or OVERRIDE_KEY),
+    }
+
+
+def _base() -> str:
+    return OVERRIDE_BASE or BASE
+
+
+def _model() -> str:
+    return OVERRIDE_MODEL or MODEL
+
+
+def _key() -> str:
+    if OVERRIDE_KEY:
+        return OVERRIDE_KEY
+    return _key_default()
+
+
+_load_overrides()
 
 
 def chat(system: str, user: str, max_tokens: int = 2048,
@@ -28,7 +108,7 @@ def chat(system: str, user: str, max_tokens: int = 2048,
     """发一次对话，返回 (正文文本, usage)。失败按状态码重试。
     reasoning_effort=low 让 DeepSeek 少想、快出 JSON（实测 reasoning 3000->~120）。"""
     payload = {
-        "model": MODEL,
+        "model": _model(),
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -41,7 +121,7 @@ def chat(system: str, user: str, max_tokens: int = 2048,
     last = None
     for attempt in range(retries):
         try:
-            r = httpx.post(f"{BASE}/chat/completions", headers=headers,
+            r = httpx.post(f"{_base()}/chat/completions", headers=headers,
                            json=payload, timeout=120)
             if r.status_code == 200:
                 d = r.json()
@@ -71,7 +151,7 @@ def chat_stream(system: str, user: str, max_tokens: int = 2048,
     import json as _json
     sink = on_piece or STREAM_SINK
     payload = {
-        "model": MODEL,
+        "model": _model(),
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "max_tokens": max_tokens, "temperature": temperature,
         "reasoning_effort": reasoning_effort, "stream": True,
@@ -79,7 +159,7 @@ def chat_stream(system: str, user: str, max_tokens: int = 2048,
     }
     headers = {"content-type": "application/json", "authorization": f"Bearer {_key()}"}
     content, usage = [], {}
-    with httpx.stream("POST", f"{BASE}/chat/completions", headers=headers,
+    with httpx.stream("POST", f"{_base()}/chat/completions", headers=headers,
                       json=payload, timeout=180) as r:
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}: {r.read()[:200]!r}")

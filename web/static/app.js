@@ -541,6 +541,21 @@
           <button data-f="cards_per_side" data-d="5">+</button></div></div>
         <div class="set-hint">每次决策给 AI 看多少张盈利卡 + 多少张亏损卡。</div></div>
 
+      <div class="card"><div class="card-h"><span class="card-t">MODEL · 模型</span>
+        <span class="muted small">${CFG.model && CFG.model.is_custom ? "自定义" : "默认网关"}</span></div>
+        <div class="set-row"><label>API URL</label>
+          <input class="txt w" id="setBase" placeholder="https://.../v1" value="${esc(CFG.model ? CFG.model.base : "")}"></div>
+        <div class="set-row"><label>模型名</label>
+          <input class="txt w" id="setModel" placeholder="deepseek/deepseek-v4.1-flash" value="${esc(CFG.model ? CFG.model.model : "")}"></div>
+        <div class="set-row"><label>API Key</label>
+          <input class="txt w" id="setKey" type="password" autocomplete="off"
+                 placeholder="${CFG.model && CFG.model.has_key ? esc(CFG.model.key_mask) + "（留空=不改）" : "填入你的 Key"}"></div>
+        <div class="set-row" style="justify-content:flex-end;gap:8px">
+          <span class="muted small" id="modelMsg"></span>
+          <button class="icon-btn" id="saveModel">
+            <svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg>保存模型</button></div>
+        <div class="set-hint">填你自己的 OpenAI 兼容接口。URL 到 /v1 为止，Key 存在本地、不提交；留空用默认网关。改了下一次调用生效。</div></div>
+
       <details class="blk"><summary>查看最近一次发给 AI 的内容</summary>
         <div style="padding:8px"><button class="icon-btn" id="traceBtn2">
           <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v5h-5"/></svg>加载</button>
@@ -559,6 +574,21 @@
       const r = await postCfg({ [f]: cur });
       if (r) { CFG = r.config; const el = { min_tp1_atr: "vMinTp1", atr_mult: "vAtr", cards_per_side: "vCards" }[f]; if (el) $(el).textContent = CFG[f]; }
     });
+    $("saveModel").onclick = async () => {
+      const msg = $("modelMsg"); msg.textContent = "保存中…";
+      const r = await postCfg({ model: {
+        base: $("setBase").value.trim(),
+        model: $("setModel").value.trim(),
+        key: $("setKey").value,          // 留空=后端不改
+      }});
+      if (r) {
+        CFG = r.config; $("setKey").value = "";
+        const m = CFG.model || {};
+        $("setKey").placeholder = m.has_key ? (m.key_mask + "（留空=不改）") : "填入你的 Key";
+        msg.textContent = "已保存";
+        setTimeout(() => { msg.textContent = ""; }, 2500);
+      } else { msg.textContent = ""; }
+    };
     $("traceBtn2").onclick = loadTrace;
     cfgLoaded = true;
   }

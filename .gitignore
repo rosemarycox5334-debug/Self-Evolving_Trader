@@ -18,8 +18,11 @@ knowledge/cards/*.jsonl
 # 回放器里临时复制的局数据（运行产物）
 viz/ep_*.json
 
-# ʵ�����в���
+# ʵ�����в���
 episodes_live/
 knowledge/cards_live/
 knowledge/cards/compressed_out/
 viz/index.json
+
+# 用户在设置页填的模型 base/model/key（含密钥，绝不提交）
+web/.model_cfg.json
