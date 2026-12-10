@@ -92,7 +92,8 @@ PLAN_SYSTEM = """你是价格行为交易分析师。下面给你两个周期的
 """
 
 
-def build_plan_prompt(warmup: pd.DataFrame) -> tuple[str, str]:
+def build_plan_prompt(warmup: pd.DataFrame, min_gap: float = 0.0,
+                      atr: float = 0.0) -> tuple[str, str]:
     base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
     system = (PLAN_SYSTEM.replace("H1", high).replace("M15", base)
               .replace("{MIN_TP1_ATR}", f"{C.MIN_TP1_ATR:g}")
@@ -100,6 +101,11 @@ def build_plan_prompt(warmup: pd.DataFrame) -> tuple[str, str]:
     m15_close = int(warmup["time"].iloc[-1]) + C.BASE_TF_SEC
     h1 = h1_text(m15_close)
     parts = []
+    if min_gap > 0:
+        # 程序已算好最小点距，直接告诉 AI，省得它自己估 ATR。
+        parts.append(f"【硬性要求】阻力和支撑的距离（阻力 − 支撑）至少 {min_gap:.2f} 点"
+                     f"（当前 ATR≈{atr:.2f}，={C.MIN_TP1_ATR:g} 个 ATR）。"
+                     f"达不到就别画区间，判铁丝网给 skip 跳过。")
     if h1:
         parts.append(f"【大周期 {high}（已收盘，定大方向；0=最新已收盘的K线）】\n" + h1)
     parts.append(f"【当前周期 {base}（0=最新）】\n" + bars_to_text(warmup, C.CONTEXT_BARS))
@@ -147,7 +153,8 @@ DECIDE_SYSTEM = """你是价格行为交易分析师，正在逐根 K 线做决�
 
 
 def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
-                        cards_text: str) -> tuple[str, str]:
+                        cards_text: str, min_tp1_pts: float = 0.0,
+                        atr: float = 0.0) -> tuple[str, str]:
     """每次把全部 seed 资料放进 system，让模型自己判周期。
     cycle 只用于选经验卡（卡仍按模型上一根报告的周期发）。"""
     base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
@@ -155,6 +162,10 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
               .replace("{MIN_TP1_ATR}", f"{C.MIN_TP1_ATR:g}")
               + "\n\n【全部参考资料（五个周期都在，自己判断当前是哪个）】\n" + all_seed())
     parts = []
+    if min_tp1_pts > 0:
+        # 程序已算好 TP1 最小点距，直接告诉 AI。
+        parts.append(f"【硬性要求】若下单，TP1 距入场至少 {min_tp1_pts:.2f} 点"
+                     f"（当前 ATR≈{atr:.2f}，={C.MIN_TP1_ATR:g} 个 ATR）。不够会被打回重挑。")
     if cards_text:
         parts.append("【过去的例子，有赢有亏，只说明当时发生了什么，不保证现在也一样】\n" + cards_text)
     m15_close = int(ctx["time"].iloc[-1]) + C.BASE_TF_SEC

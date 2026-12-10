@@ -21,22 +21,33 @@ class AIDecider:
         self.last_cycle = "震荡区间"   # 上一根模型报告的周期，用于选 seed/卡
         self.last_trace = None          # 最近一次调用的回放数据(prompt/卡/原始输出)
         self.stream_sink = None         # 兼容旧接口：callable(piece,kind)
-        self.stream_factory = None      # 实盘：callable(phase)->sink，每次调用模型开新的一段
+        self.stream_open = None         # 实盘：callable(phase)，一根K线决策开始时开一段
+        self.stream_factory = None      # 实盘：callable(phase, try_idx)->sink，写入当前段
         self.stream_end = None          # 实盘：callable()，一段结束
+        self._turn_try = 0              # 本段内第几次调用模型（0=首次，>0=重试）
 
     def _chat(self, system, user, max_tokens, phase="decide"):
         if self.stream_factory is not None:
-            sink = self.stream_factory(phase)
-            try:
-                return llm.chat_stream(system, user, max_tokens=max_tokens,
-                                       temperature=self.temp, on_piece=sink)
-            finally:
-                if self.stream_end:
-                    self.stream_end()
+            # 同一根 K 线内的多次调用（空输出重试 / TP1 重挑 / 区间重画）并进一段，
+            # 由 _begin_turn/_end_turn 控制段边界；这里只在重试时插一个分隔标记。
+            sink = self.stream_factory(phase, self._turn_try)
+            self._turn_try += 1
+            return llm.chat_stream(system, user, max_tokens=max_tokens,
+                                   temperature=self.temp, on_piece=sink)
         if self.stream_sink is not None:
             return llm.chat_stream(system, user, max_tokens=max_tokens,
                                    temperature=self.temp, on_piece=self.stream_sink)
         return llm.chat(system, user, max_tokens=max_tokens, temperature=self.temp)
+
+    def _begin_turn(self, phase: str):
+        """一根 K 线的决策开始：开一段流（之后的重试都并进这一段）。"""
+        self._turn_try = 0
+        if self.stream_open is not None:
+            self.stream_open(phase)
+
+    def _end_turn(self):
+        if self.stream_end is not None:
+            self.stream_end()
 
     def _acc(self, usage):
         self.usage["prompt"] += usage.get("prompt_tokens", 0)
@@ -44,11 +55,16 @@ class AIDecider:
         self.usage["calls"] += 1
 
     def plan(self, warmup: pd.DataFrame) -> ZonePlan:
-        system, user = P.build_plan_prompt(warmup)
         atr = float(warmup["atr"].iloc[-1])
-        min_width = C.MIN_TP1_ATR * atr          # 区间上下价距离至少这么宽
+        min_width = C.MIN_TP1_ATR * atr          # 区间上下价距离至少这么宽（点数）
+        # 程序先算好"至少间隔多少点"，直接写进提示词，AI 不用自己估 ATR。
+        system, user = P.build_plan_prompt(warmup, min_gap=min_width, atr=atr)
 
-        d, raw = self._ask_json(system, user, self.mtp, "plan")
+        self._begin_turn("plan")
+        try:
+            d, raw = self._ask_json(system, user, self.mtp, "plan")
+        finally:
+            pass
         extra_user = user
         self.last_trace = {"phase": "plan", "system": system, "user": user,
                            "cards_text": "", "raw_output": raw}
@@ -57,6 +73,7 @@ class AIDecider:
             upper = float(warmup["high"].tail(50).max())
             lower = float(warmup["low"].tail(50).min())
             self.last_cycle = "震荡区间"
+            self._end_turn()
             return ZonePlan("震荡区间", upper, lower, reason="模型两次无JSON，兜底用高低点")
 
         def _parse(dd):
@@ -75,11 +92,11 @@ class AIDecider:
             for _ in range(C.MAX_TP1_RETRY):
                 if (upper - lower) >= min_width:
                     break
-                width_atr = (upper - lower) / atr
+                width_pts = upper - lower
                 extra_user = (extra_user +
-                    f"\n\n【重画区间】你上次给的区间只有 {width_atr:.2f} 个 ATR 宽"
+                    f"\n\n【重画区间】你上次给的区间只有 {width_pts:.2f} 点宽"
                     f"（阻力 {upper:.2f} - 支撑 {lower:.2f}），太窄。规则要求支撑与阻力的距离"
-                    f"至少 {C.MIN_TP1_ATR} 个 ATR（当前 ATR≈{atr:.2f}，即至少 {min_width:.2f} 点），"
+                    f"至少 {min_width:.2f} 点（={C.MIN_TP1_ATR} 个 ATR，当前 ATR≈{atr:.2f}），"
                     f"否则 TP1 放到对侧也到不了最小盈利。请重新给出更宽的支撑阻力；"
                     f"若这段确实没有足够宽的结构，就判为铁丝网、给 skip 跳过。只输出 JSON。")
                 d2, raw2 = self._ask_json(system, extra_user, self.mtp, "plan")
@@ -95,10 +112,11 @@ class AIDecider:
             if skip == 0 and (upper - lower) < min_width:
                 skip = C.SKIP_MIN
                 d = dict(d)
-                d["reason"] = (f"区间仅 {(upper - lower) / atr:.2f} ATR 宽，"
-                               f"不足 {C.MIN_TP1_ATR} ATR，按铁丝网跳过")
+                d["reason"] = (f"区间仅 {upper - lower:.2f} 点宽，"
+                               f"不足 {min_width:.2f} 点({C.MIN_TP1_ATR} ATR)，按铁丝网跳过")
 
         self.last_cycle = cycle
+        self._end_turn()
         return ZonePlan(cycle=cycle, upper=upper, lower=lower,
                         reason=str(d.get("reason", ""))[:300], skip=skip)
 
@@ -109,14 +127,18 @@ class AIDecider:
         if self.card_provider is not None:
             cards_text = self.card_provider(cycle, self.around_time) or ""
         state_text = P.state_to_text(state)
-        system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text)
         # 当前 ATR，用来量 TP1 够不够 MIN_TP1_ATR
         atr = 0.0
         try:
             atr = float(ctx["atr"].iloc[-1])
         except Exception:
             atr = 0.0
+        min_tp1_pts = C.MIN_TP1_ATR * atr        # 程序先算好 TP1 至少离入场多少点
+        # 把"至少多少点"直接写进提示词，AI 不用自己估 ATR。
+        system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text,
+                                             min_tp1_pts=min_tp1_pts, atr=atr)
 
+        self._begin_turn("decide")
         d, raw = self._ask_json(system, user, self.mtd, "decide")
         # TP1 最小 ATR 校验：不够就把实情打回去，让 AI 重挑 tp1
         extra_user = user
@@ -128,15 +150,14 @@ class AIDecider:
                 entry, tp1 = _f(d.get("entry")), _f(d.get("tp1"))
                 if not entry or not tp1:
                     break
-                tp1_atr = abs(tp1 - entry) / atr
-                if tp1_atr >= C.MIN_TP1_ATR:
+                tp1_pts = abs(tp1 - entry)
+                if tp1_pts >= min_tp1_pts:
                     break
-                need = C.MIN_TP1_ATR
                 extra_user = (extra_user +
-                    f"\n\n【重挑 TP1】你上次给的 TP1={tp1}，离入场只有 {tp1_atr:.2f} 个 ATR，"
-                    f"不够。规则要求 TP1 距入场至少 {need} 个 ATR（当前 ATR≈{atr:.2f}，"
-                    f"即至少 {need * atr:.2f} 点）。请把 TP1 放到更远的结构目标重做这次决策，"
-                    f"其它字段照常，只输出 JSON。")
+                    f"\n\n【重挑 TP1】你上次给的 TP1={tp1}，离入场只有 {tp1_pts:.2f} 点，"
+                    f"不够。规则要求 TP1 距入场至少 {min_tp1_pts:.2f} 点"
+                    f"（={C.MIN_TP1_ATR} 个 ATR，当前 ATR≈{atr:.2f}）。"
+                    f"请把 TP1 放到更远的结构目标重做这次决策，其它字段照常，只输出 JSON。")
                 d2, raw2 = self._ask_json(system, extra_user, self.mtd, "decide")
                 if d2 is None:
                     break
@@ -144,6 +165,7 @@ class AIDecider:
 
         self.last_trace = {"phase": "decide", "system": system, "user": extra_user,
                            "cards_text": cards_text, "raw_output": raw}
+        self._end_turn()
         if d is None:
             return BarDecision("hold", reason="模型两次无JSON，保守不动")
         action = d.get("action", "hold")

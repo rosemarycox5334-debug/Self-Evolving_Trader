@@ -99,7 +99,8 @@ class LiveEngine:
         return closed.reset_index(drop=True)
 
     # ---------------- 流式：AI 边想边推 ----------------
-    def _make_sink(self, phase: str):
+    def _open_stream(self, phase: str):
+        """一根 K 线的决策开始：开一段新流（本段内的重试都并进来）。"""
         with self.stream_cond:
             self.stream_seq += 1
             self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "",
@@ -107,6 +108,18 @@ class LiveEngine:
             self.ai_busy = True
             self.ai_task = "开局判周期" if phase == "plan" else "逐根决策"
             self.stream_cond.notify_all()
+
+    def _make_sink(self, phase: str, try_idx: int = 0):
+        """返回写入当前段的 sink。try_idx>0 表示本段内的重试，先插一个分隔标记。
+        若还没开段（兼容直接调用），则补开一段。"""
+        with self.stream_cond:
+            if self.stream_cur.get("done", True):
+                self._open_stream_locked(phase)
+            if try_idx > 0:
+                sep = f"\n\n── 第 {try_idx + 1} 次（重挑，上次不合规）──\n"
+                self.stream_cur["content"] += sep
+                self.stream_cond.notify_all()
+
         def sink(piece: str, kind: str):
             with self.stream_cond:
                 if kind == "reasoning":
@@ -115,6 +128,15 @@ class LiveEngine:
                     self.stream_cur["content"] += piece
                 self.stream_cond.notify_all()
         return sink
+
+    def _open_stream_locked(self, phase: str):
+        """已持 stream_cond 时开段。"""
+        self.stream_seq += 1
+        self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "",
+                           "t": int(time.time()), "phase": phase, "done": False}
+        self.ai_busy = True
+        self.ai_task = "开局判周期" if phase == "plan" else "逐根决策"
+        self.stream_cond.notify_all()
 
     def _flush_stream(self):
         with self.stream_cond:
@@ -255,7 +277,8 @@ class LiveEngine:
             self.queue = collections.deque(j for j in self.queue if j > last_idx)
             self.ai = AIDecider(card_provider=CARDS.make_provider(),
                                 around_time=int(df["time"].iloc[last_idx]))
-            self.ai.stream_factory = self._make_sink     # 每次调用模型开一段，页面逐字显示
+            self.ai.stream_open = self._open_stream      # 一根K线决策开始时开一段
+            self.ai.stream_factory = self._make_sink     # 每次调用模型写入当前段，重试并进来
             self.ai.stream_end = self._flush_stream
             self.runner = EpisodeRunner(self.ai, self._next_id())
         self._set_busy(True, "开局判周期")
