@@ -61,6 +61,8 @@ def chat(system: str, user: str, max_tokens: int = 2048,
 def extract_json(text: str) -> dict:
     """从可能混有思考的正文里截第一个 { 到最后一个 }，解析为 dict。
     容忍末尾被 max_tokens 截断：尝试补齐引号/括号再解析。"""
+    if not text:
+        raise ValueError("模型返回空内容")
     s = text.find("{")
     if s == -1:
         raise ValueError(f"输出里找不到 JSON:\n{text[:300]}")
