@@ -163,11 +163,19 @@ def _compress_side(cycle: str, side_cards: list[dict], side_name: str) -> list[d
         kept, dropped, how = _fallback_keep(side_cards, keep_n)
     else:
         kept = [c for c in side_cards if c["card_id"] in keep_ids]
-        if len(kept) != keep_n:   # AI 返回数量不对 -> 兜底
-            kept, dropped, how = _fallback_keep(side_cards, keep_n)
+        # 数量容错：不足则按 |R| 补齐，多了则截断，不再整单丢弃
+        if len(kept) < keep_n:
+            rest = sorted([c for c in side_cards if c["card_id"] not in keep_ids],
+                          key=lambda c: abs(c["result"]["R"]), reverse=True)
+            kept += rest[:keep_n - len(kept)]
+            how = "ai+补齐"
+        elif len(kept) > keep_n:
+            kept = kept[:keep_n]
+            how = "ai+截断"
         else:
-            dropped = [c for c in side_cards if c["card_id"] not in keep_ids]
             how = "ai"
+        kept_ids = {c["card_id"] for c in kept}
+        dropped = [c for c in side_cards if c["card_id"] not in kept_ids]
     # 归档被压掉的卡(不删)
     if dropped:
         _append(_archive_file(cycle), dropped)
@@ -176,28 +184,35 @@ def _compress_side(cycle: str, side_cards: list[dict], side_name: str) -> list[d
 
 
 def _ask_ai_keep(side_cards: list[dict], keep_n: int, side_name: str) -> list[str] | None:
-    """让 AI 选 keep_n 张最有代表性、最不雷同的。返回 card_id 列表，失败返回 None。"""
+    """让 AI 选 keep_n 张最有代表性、最不雷同的。返回 card_id 列表，失败返回 None。
+    用序号(1..N)让 AI 选,输出短、不易被截断,再映射回 card_id。"""
     lines = []
-    for c in side_cards:
+    for n, c in enumerate(side_cards, 1):
         d = c["decision"]
         lines.append(
-            f"[{c['card_id']}] R={c['result']['R']} 周期={c['cycle']}\n"
-            f"  理由: {c['reason']}\n"
-            f"  决策: {d['action']} {d['side']} 入场{d['entry']} 止损{d['sl']} tp1={d['tp1']} tp2={d['tp2']}\n"
-            f"  K线: {c['bars'][:200]}..."
+            f"#{n} R={c['result']['R']} 周期={c['cycle']}\n"
+            f"  理由: {c['reason'][:120]}\n"
+            f"  决策: {d['action']} {d['side']} 入场{d['entry']} 止损{d['sl']} tp1={d['tp1']} tp2={d['tp2']}"
         )
-    system = (f"下面是同一市场周期的 {len(side_cards)} 张{side_name}交易例子。"
-              f"请选出 {keep_n} 张最有代表性、互相最不雷同的保留："
+    system = (f"下面是同一市场周期的 {len(side_cards)} 个{side_name}交易例子(编号 1 到 {len(side_cards)})。"
+              f"请选出 {keep_n} 个最有代表性、互相最不雷同的保留："
               f"优先保留入场方式不同、理由不同、结果大小不同的；扔掉几乎重复的。\n"
-              f'只输出 JSON: {{"keep": ["card_id1", ...共' + str(keep_n) + '个], "reason": "为什么留这些"}}')
+              f'只输出 JSON: {{"keep": [选{keep_n}个编号数字], "reason": "为什么"}}')
     user = "\n\n".join(lines)
     try:
-        txt, _ = llm.chat(system, user, max_tokens=2048, temperature=0.3)
+        txt, _ = llm.chat(system, user, max_tokens=4096, temperature=0.3)
         d = llm.extract_json(txt)
-        keep = d.get("keep", [])
-        valid = {c["card_id"] for c in side_cards}
-        keep = [k for k in keep if k in valid]
-        return keep if len(keep) == keep_n else None
+        nums = d.get("keep", [])
+        ids = []
+        for x in nums:
+            try:
+                idx = int(x) - 1
+                if 0 <= idx < len(side_cards):
+                    ids.append(side_cards[idx]["card_id"])
+            except (TypeError, ValueError):
+                pass
+        ids = list(dict.fromkeys(ids))   # 去重保序
+        return ids if ids else None
     except Exception:
         return None
 
