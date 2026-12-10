@@ -322,8 +322,12 @@
       out.push(`<span class="badge ${cls}">${ACT[act] || act}${side ? (side === "buy" ? " · 多" : " · 空") : ""}</span>`);
     }
     if (cyc && /"cycle"\s*:\s*"[^"]*"/.test(raw)) out.push(cycleChip(cyc));
-    const nums = [["upper", "阻力", "c-res"], ["lower", "支撑", "c-sup"], ["entry", "入场", "c-entry"],
-                  ["sl", "止损", "c-sl"], ["tp1", "TP1", "c-tp"], ["tp2", "TP2", "c-tp"], ["skip", "跳过", ""]];
+    const skipV = partialNum(raw, "skip");
+    const skipping = skipV !== null && skipV > 0;
+    const nums = skipping
+      ? [["skip", "跳过", ""]]
+      : [["upper", "阻力", "c-res"], ["lower", "支撑", "c-sup"], ["entry", "入场", "c-entry"],
+         ["sl", "止损", "c-sl"], ["tp1", "TP1", "c-tp"], ["tp2", "TP2", "c-tp"], ["skip", "跳过", ""]];
     for (const [k, label, cls] of nums) {
       const v = partialNum(raw, k);
       if (v === null || (v === 0 && k !== "skip") || (k === "skip" && !v)) continue;
