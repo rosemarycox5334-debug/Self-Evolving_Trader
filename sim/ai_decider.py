@@ -45,17 +45,11 @@ class AIDecider:
 
     def plan(self, warmup: pd.DataFrame) -> ZonePlan:
         system, user = P.build_plan_prompt(warmup)
-        d = None
-        raw = ""
-        for attempt in range(2):  # 偶发空输出 -> 重试一次
-            txt, usage = self._chat(system, user, self.mtp, "plan")
-            self._acc(usage)
-            raw = txt
-            try:
-                d = llm.extract_json(txt)
-                break
-            except ValueError:
-                continue
+        atr = float(warmup["atr"].iloc[-1])
+        min_width = C.MIN_TP1_ATR * atr          # 区间上下价距离至少这么宽
+
+        d, raw = self._ask_json(system, user, self.mtp, "plan")
+        extra_user = user
         self.last_trace = {"phase": "plan", "system": system, "user": user,
                            "cards_text": "", "raw_output": raw}
         if d is None:
@@ -64,22 +58,47 @@ class AIDecider:
             lower = float(warmup["low"].tail(50).min())
             self.last_cycle = "震荡区间"
             return ZonePlan("震荡区间", upper, lower, reason="模型两次无JSON，兜底用高低点")
-        cycle = d.get("cycle", "震荡区间")
-        if cycle not in C.CYCLES:
-            cycle = "震荡区间"
-        upper = float(d["upper"])
-        lower = float(d["lower"])
-        if upper < lower:
-            upper, lower = lower, upper
+
+        def _parse(dd):
+            cyc = dd.get("cycle", "震荡区间")
+            cyc = cyc if cyc in C.CYCLES else "震荡区间"
+            up, lo = float(dd.get("upper")), float(dd.get("lower"))
+            if up < lo:
+                up, lo = lo, up
+            return cyc, up, lo, _clip_skip(dd.get("skip", 0))
+
+        cycle, upper, lower, skip = _parse(d)
+
+        # 区间宽度 < TP1 最小 ATR -> 打回让 AI 重画区间（最多 MAX_TP1_RETRY 次）。
+        # AI 主动跳过的不校验宽度（它已选择不做）。
+        if skip == 0 and atr > 0:
+            for _ in range(C.MAX_TP1_RETRY):
+                if (upper - lower) >= min_width:
+                    break
+                width_atr = (upper - lower) / atr
+                extra_user = (extra_user +
+                    f"\n\n【重画区间】你上次给的区间只有 {width_atr:.2f} 个 ATR 宽"
+                    f"（阻力 {upper:.2f} - 支撑 {lower:.2f}），太窄。规则要求支撑与阻力的距离"
+                    f"至少 {C.MIN_TP1_ATR} 个 ATR（当前 ATR≈{atr:.2f}，即至少 {min_width:.2f} 点），"
+                    f"否则 TP1 放到对侧也到不了最小盈利。请重新给出更宽的支撑阻力；"
+                    f"若这段确实没有足够宽的结构，就判为铁丝网、给 skip 跳过。只输出 JSON。")
+                d2, raw2 = self._ask_json(system, extra_user, self.mtp, "plan")
+                if d2 is None:
+                    break
+                d, raw = d2, raw2
+                cycle, upper, lower, skip = _parse(d2)
+                self.last_trace["user"] = extra_user
+                self.last_trace["raw_output"] = raw
+                if skip > 0:
+                    break
+            # 重画后仍太窄且 AI 没主动跳 -> 当铁丝网跳过
+            if skip == 0 and (upper - lower) < min_width:
+                skip = C.SKIP_MIN
+                d = dict(d)
+                d["reason"] = (f"区间仅 {(upper - lower) / atr:.2f} ATR 宽，"
+                               f"不足 {C.MIN_TP1_ATR} ATR，按铁丝网跳过")
+
         self.last_cycle = cycle
-        # 跳过：AI 给的 skip 根数，夹在 [SKIP_MIN, SKIP_MAX]；0 或缺省=不跳
-        skip = 0
-        try:
-            sv = int(d.get("skip", 0) or 0)
-            if sv > 0:
-                skip = max(C.SKIP_MIN, min(C.SKIP_MAX, sv))
-        except (TypeError, ValueError):
-            skip = 0
         return ZonePlan(cycle=cycle, upper=upper, lower=lower,
                         reason=str(d.get("reason", ""))[:300], skip=skip)
 
@@ -165,6 +184,15 @@ def _f(v):
         return float(v)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _clip_skip(v) -> int:
+    """AI 给的 skip 根数，夹在 [SKIP_MIN, SKIP_MAX]；0 或非法=不跳。"""
+    try:
+        sv = int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(C.SKIP_MIN, min(C.SKIP_MAX, sv)) if sv > 0 else 0
 
 
 if __name__ == "__main__":

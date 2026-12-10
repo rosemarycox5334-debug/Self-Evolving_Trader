@@ -76,6 +76,10 @@ PLAN_SYSTEM = """你是价格行为交易分析师。下面给你两个周期的
 你的任务：判断当前 M15 的市场周期，并给出上下两个关键价格（上方阻力、下方支撑）。
 市场周期只能是这五个之一：极速上涨、极速下跌、上涨通道、下跌通道、震荡区间。
 
+重要：上方阻力和下方支撑之间的距离，至少要有 {MIN_TP1_ATR} 个 ATR 宽。
+因为入场后 TP1 常放到区间对侧，区间太窄则 TP1 到不了最小盈利。
+如果这段行情找不出这么宽的清晰结构，就不要硬画一个窄区间，直接判铁丝网、给 skip 跳过。
+
 如果这段行情没有清晰结构、不值得做（例如铁丝网 barbwire：价格贴着 20EMA 来回缠、全是小实体和十字星、上下边界几乎重叠），
 就不要硬给交易区间。此时把 skip 设为你想跳过的 K 线根数（5 到 50 之间），程序会快进这么多根，再让你重新判断。
 有清晰的支撑阻力、值得等机会时，skip 填 0。
@@ -91,6 +95,7 @@ PLAN_SYSTEM = """你是价格行为交易分析师。下面给你两个周期的
 def build_plan_prompt(warmup: pd.DataFrame) -> tuple[str, str]:
     base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
     system = (PLAN_SYSTEM.replace("H1", high).replace("M15", base)
+              .replace("{MIN_TP1_ATR}", f"{C.MIN_TP1_ATR:g}")
               + "\n\n【全部参考资料（五个周期都在里面，自己判断是哪个）】\n" + all_seed())
     m15_close = int(warmup["time"].iloc[-1]) + C.BASE_TF_SEC
     h1 = h1_text(m15_close)
