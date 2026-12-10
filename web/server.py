@@ -49,6 +49,13 @@ def api_bars():
     return JSONResponse(engine.bars())
 
 
+@app.get("/api/heat")
+def api_heat(since: int = 0):
+    if engine.m15 is None:
+        return JSONResponse({"booting": True})
+    return JSONResponse(engine.heat_payload(since))
+
+
 @app.get("/api/trace")
 def api_trace():
     return JSONResponse(engine.trace())

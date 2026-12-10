@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=9" />
+  <link rel="stylesheet" href="/static/style.css?v=10" />
   <script src="/static/vendor/lightweight-charts.js"></script>
 </head>
 <body>
@@ -78,6 +78,8 @@
               <span><b class="vl" style="--c:var(--ev-order)"></b>下单</span>
               <span><b class="vl" style="--c:var(--ev-fill)"></b>成交</span>
               <span><b class="vl" style="--c:var(--ev-exit)"></b>出场</span>
+              <span class="lg-heat" id="lgHeat"><i class="heat-sw"></i>挂单热力</span>
+              <span class="lg-vp" id="lgVp"><i style="--c:#a78bfa"></i>成交量分布</span>
             </div>
             <div class="ph-actions">
               <button class="icon-btn" id="fitBtn" title="回到最新一根">
@@ -89,6 +91,7 @@
             </div>
           </div>
           <div class="chart-box">
+            <canvas class="heat" id="m15Heat"></canvas>
             <div class="chart" id="m15Chart"></div>
             <canvas class="overlay" id="m15Overlay"></canvas>
           </div>
@@ -157,6 +160,6 @@
   <div class="toast" id="toast"></div>
 
   <script src="/static/bg.js?v=1"></script>
-  <script src="/static/app.js?v=12"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>

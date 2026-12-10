@@ -1,0 +1,405 @@
+"""挂单热力图（订单簿）+ 成交量分布。币安 U 本位永续公开接口，无需 key。
+
+挂单热力图
+  每 DEPTH_SEC 秒取一次 /fapi/v1/depth（每边 1000 档），按价位格子聚合：
+  记下每个格子里的买单量、卖单量。按"分钟"存，页面再按当前周期折成列。
+  币安不给历史挂单，只能从服务启动那刻开始攒。深度只覆盖现价附近
+  （XAUUSDT 约 ±16 点），超出范围的价位没有数据，不画。
+成交量分布
+  取最近 VP_HOURS 小时的 1 分钟 K 线，把每根的成交量按 [最低, 最高] 平摊到价位格子里。
+  给出 POC（成交量最大的价位）和 70% 价值区。这是按 K 线估的，不是逐笔成交。
+
+给 AI 的文本只有数字和中性描述，不下结论。取不到的部分自动跳过。
+"""
+from __future__ import annotations
+import math
+import statistics
+import threading
+import time
+from collections import defaultdict
+
+from . import binance_feed as F
+
+DEPTH_SEC = 10            # 取挂单快照的间隔（秒）
+KLINE_SEC = 30            # 刷新 1 分钟 K 线的间隔（秒）
+HEAT_KEEP_H = 48          # 热力图保留多少小时
+VP_HOURS = 72             # 成交量分布看多少小时
+VP_MAX_ROWS = 120         # 成交量分布最多这么多行
+WALL_WINDOW_SEC = 300     # 给 AI 的挂单墙：取最近几秒的平均
+HVN_MIN_RATIO = 1.5       # 高成交量价位：至少是非空格子平均值的这么多倍
+
+
+# ---------------- 小工具 ----------------
+
+def nice_bin(price: float) -> float:
+    """价格格子：现价的 0.025%，取整到 1/2/5 × 10^k。XAU 3780 -> 1，BTC 11 万 -> 20。"""
+    t = max(price * 0.00025, 1e-9)
+    e = math.floor(math.log10(t))
+    m = t / 10 ** e
+    step = 1 if m < 1.5 else 2 if m < 3.5 else 5 if m < 7.5 else 10
+    return round(step * 10 ** e, 10)
+
+
+def _dec(b: float) -> int:
+    """格子大小需要几位小数。"""
+    return 0 if b >= 1 else min(8, max(0, -math.floor(math.log10(b) + 1e-9)))
+
+
+def _fl(p: float, b: float) -> int:
+    """价格落在第几个格子（加一点容差，避免 3.15/0.05 = 62.9999 这种误差）。"""
+    return math.floor(p / b + 1e-9)
+
+
+def _r3(x: float) -> float:
+    return float(f"{x:.3g}")
+
+
+def _rng(i: int, b: float, d: int) -> str:
+    return f"{i * b:.{d}f}-{(i + 1) * b:.{d}f}"
+
+
+# ---------------- 成交量分布计算（纯函数，方便单测） ----------------
+
+def vp_calc(bars: list[tuple], b0: float) -> dict | None:
+    """bars: [(high, low, volume), ...]。返回成交量分布；没数据返回 None。"""
+    bars = [x for x in bars if x[2] > 0]
+    if not bars:
+        return None
+    lo = min(l for _, l, _ in bars)
+    hi = max(h for h, _, _ in bars)
+    n0 = max(1, math.ceil((hi - lo) / b0))
+    k = max(1, math.ceil(n0 / VP_MAX_ROWS))
+    vb = round(b0 * k, 10)
+    i0, i1 = _fl(lo, vb), _fl(hi, vb)
+    n = i1 - i0 + 1
+    vol = [0.0] * n
+    for h, l, v in bars:
+        a, c = _fl(l, vb), _fl(h, vb)
+        if a == c or h - l <= 1e-12:
+            vol[a - i0] += v
+            continue
+        span = h - l
+        for i in range(a, c + 1):
+            s_lo, s_hi = max(l, i * vb), min(h, (i + 1) * vb)
+            if s_hi > s_lo:
+                vol[i - i0] += v * (s_hi - s_lo) / span
+    total = sum(vol)
+    if total <= 0:
+        return None
+    poc = max(range(n), key=lambda j: vol[j])
+    lo_j = hi_j = poc
+    acc, target = vol[poc], 0.7 * total
+    while acc < target:                      # 从 POC 往两边扩，每次并入量更大的那一侧
+        up = vol[hi_j + 1] if hi_j + 1 < n else -1.0
+        dn = vol[lo_j - 1] if lo_j - 1 >= 0 else -1.0
+        if up < 0 and dn < 0:
+            break
+        if up >= dn:
+            hi_j += 1; acc += up
+        else:
+            lo_j -= 1; acc += dn
+    nz = [x for x in vol if x > 0]
+    mean_nz = sum(nz) / len(nz)
+    hvn = [j for j in range(n)
+           if vol[j] >= HVN_MIN_RATIO * mean_nz
+           and vol[j] >= (vol[j - 1] if j > 0 else 0.0)
+           and vol[j] >= (vol[j + 1] if j + 1 < n else 0.0)]
+    hvn.sort(key=lambda j: -vol[j])
+    return {
+        "bin": vb,
+        "rows": [[i0 + j, _r3(vol[j])] for j in range(n) if vol[j] > 0],
+        "poc": round((i0 + poc + 0.5) * vb, 8),
+        "val": round((i0 + lo_j) * vb, 8),
+        "vah": round((i0 + hi_j + 1) * vb, 8),
+        "hours": VP_HOURS,
+        "_total": total,
+        "_hvn": [(i0 + j, vol[j] / total * 100) for j in hvn[:8]],
+    }
+
+
+# ---------------- 数据源 ----------------
+
+class HeatFeed:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.symbol = ""
+        self.bin = 1.0
+        self.gen = 0
+        self.started_at = 0.0
+        # 分钟 -> {格子序号: [买单量和, 卖单量和, 次数]}
+        self.minutes: dict[int, dict[int, list]] = {}
+        # 1 分钟 K 线：开盘秒 -> (high, low, volume)
+        self.k1: dict[int, tuple] = {}
+        self.last_depth: dict | None = None
+        self._need_backfill = False
+        self._vp_cache: tuple = (0.0, -1, None)
+        self._threads: list[threading.Thread] = []
+        self.error = ""
+
+    # ---- 启停 / 切换品种 ----
+    def start(self, symbol: str, price: float):
+        if self._threads:
+            return
+        self.set_symbol(symbol, price)
+        for fn, name in ((self._depth_loop, "heat-depth"), (self._kline_loop, "heat-k1")):
+            t = threading.Thread(target=fn, name=name, daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    def set_symbol(self, symbol: str, price: float):
+        """换品种：清空所有数据，重新攒。"""
+        with self.lock:
+            self.symbol = symbol
+            self.bin = nice_bin(price) if price and price > 0 else 1.0
+            self.gen += 1
+            self.minutes = {}
+            self.k1 = {}
+            self.last_depth = None
+            self.started_at = time.time()
+            self._need_backfill = True
+            self._vp_cache = (0.0, -1, None)
+            self.error = ""
+
+    # ---- 后台线程 ----
+    def _depth_loop(self):
+        n = 0
+        while True:
+            t0 = time.time()
+            try:
+                with self.lock:
+                    sym, gen = self.symbol, self.gen
+                if sym:
+                    d = F._get("/fapi/v1/depth", {"symbol": sym, "limit": 1000})
+                    self._ingest_depth(d, t0, gen)
+                    self.error = ""
+                n += 1
+                if n % 6 == 0:
+                    self._prune()
+            except Exception as e:
+                self.error = f"挂单数据取不到：{e}"
+            time.sleep(max(1.0, DEPTH_SEC - (time.time() - t0)))
+
+    def _kline_loop(self):
+        while True:
+            try:
+                with self.lock:
+                    sym, gen, need = self.symbol, self.gen, self._need_backfill
+                if sym:
+                    if need:
+                        self._backfill(sym, gen)
+                    else:
+                        self._refresh_k1(sym, gen)
+            except Exception as e:
+                self.error = f"成交量数据取不到：{e}"
+            time.sleep(KLINE_SEC)
+
+    def _backfill(self, sym: str, gen: int):
+        want = VP_HOURS * 60
+        got: dict[int, tuple] = {}
+        end_ms = None
+        while len(got) < want:
+            params = {"symbol": sym, "interval": "1m", "limit": 1500}
+            if end_ms is not None:
+                params["endTime"] = end_ms
+            raw = F._get("/fapi/v1/klines", params)
+            if not raw:
+                break
+            for k in raw:
+                got[int(k[0]) // 1000] = (float(k[2]), float(k[3]), float(k[5]))
+            end_ms = int(raw[0][0]) - 1
+            if len(raw) < 1500:
+                break
+        with self.lock:
+            if gen != self.gen:
+                return
+            self.k1.update(got)
+            self._need_backfill = False
+
+    def _refresh_k1(self, sym: str, gen: int):
+        with self.lock:
+            newest = max(self.k1) if self.k1 else 0
+        gap_min = int((time.time() - newest) // 60) + 2
+        raw = F._get("/fapi/v1/klines", {"symbol": sym, "interval": "1m",
+                                         "limit": max(5, min(1000, gap_min))})
+        with self.lock:
+            if gen != self.gen:
+                return
+            for k in raw:
+                self.k1[int(k[0]) // 1000] = (float(k[2]), float(k[3]), float(k[5]))
+            cut = time.time() - VP_HOURS * 3600 - 120
+            for t in [t for t in self.k1 if t < cut]:
+                del self.k1[t]
+
+    def _prune(self):
+        cut = time.time() - HEAT_KEEP_H * 3600
+        with self.lock:
+            for m in [m for m in self.minutes if m < cut]:
+                del self.minutes[m]
+
+    # ---- 挂单快照入库 ----
+    def _ingest_depth(self, d: dict, now: float, gen: int):
+        bids = [(float(p), float(q)) for p, q in d.get("bids", [])]
+        asks = [(float(p), float(q)) for p, q in d.get("asks", [])]
+        if not bids or not asks:
+            return
+        with self.lock:
+            if gen != self.gen:
+                return
+            b = self.bin
+        # 最外层的格子只盖了一部分（再外面的档位没返回），不要，免得量被低估
+        first = _fl(bids[-1][0], b) + 1
+        last = _fl(asks[-1][0], b) - 1
+        if last < first:
+            return
+        bid_q: dict[int, float] = defaultdict(float)
+        ask_q: dict[int, float] = defaultdict(float)
+        for p, q in bids:
+            bid_q[_fl(p, b)] += q
+        for p, q in asks:
+            ask_q[_fl(p, b)] += q
+        minute = int(now // 60) * 60
+        with self.lock:
+            if gen != self.gen:
+                return
+            row = self.minutes.setdefault(minute, {})
+            for i in range(first, last + 1):
+                cell = row.get(i)
+                if cell is None:
+                    cell = row[i] = [0.0, 0.0, 0]
+                cell[0] += bid_q.get(i, 0.0)
+                cell[1] += ask_q.get(i, 0.0)
+                cell[2] += 1
+            self.last_depth = {"t": int(now), "lo": bids[-1][0], "hi": asks[-1][0]}
+
+    # ---- 给页面 ----
+    def _columns(self, col_sec: int, since: int) -> list:
+        """把分钟桶折成列。每个格子给一个带符号的数：正=买单为主，负=卖单为主，绝对值=平均挂单量。"""
+        agg: dict[int, dict[int, list]] = {}
+        with self.lock:
+            for m, row in self.minutes.items():
+                if m < since:
+                    continue
+                cs = m // col_sec * col_sec
+                if cs < since:
+                    continue
+                tgt = agg.setdefault(cs, {})
+                for i, (bq, aq, c) in row.items():
+                    t = tgt.get(i)
+                    if t is None:
+                        tgt[i] = [bq, aq, c]
+                    else:
+                        t[0] += bq; t[1] += aq; t[2] += c
+        out = []
+        for cs in sorted(agg):
+            cells = []
+            for i, (bq, aq, c) in agg[cs].items():
+                if c <= 0:
+                    continue
+                b_avg, a_avg = bq / c, aq / c
+                tot = b_avg + a_avg
+                if tot <= 0:
+                    continue
+                cells.append([i, _r3(tot) if b_avg >= a_avg else -_r3(tot)])
+            out.append({"t": cs, "c": cells})
+        return out
+
+    def profile(self) -> dict | None:
+        now = time.time()
+        with self.lock:
+            ts, g, res = self._vp_cache
+            if res is not None and g == self.gen and now - ts < 5:
+                return res
+            cut = now - VP_HOURS * 3600
+            bars = [v for t, v in self.k1.items() if t >= cut]
+            b0, gen = self.bin, self.gen
+        res = vp_calc(bars, b0)
+        with self.lock:
+            if gen == self.gen:
+                self._vp_cache = (now, gen, res)
+        return res
+
+    def payload(self, tf_sec: int, since: int, price: float | None) -> dict:
+        col_sec = max(60, tf_sec // 5)
+        with self.lock:
+            key = f"{self.symbol}:{tf_sec}:{self.gen}:{int(self.started_at)}"
+            b, ld, err = self.bin, self.last_depth, self.error
+        vp = self.profile()
+        if vp:
+            vp = {k: v for k, v in vp.items() if not k.startswith("_")}
+        return {"key": key, "bin": b, "col_sec": col_sec, "step": tf_sec,
+                "cols": self._columns(col_sec, since), "vp": vp, "price": price,
+                "depth": ld, "ts": int(time.time()), "error": err}
+
+    # ---- 给 AI：只给数字和中性描述 ----
+    def _wall_text(self, price: float) -> str:
+        now = time.time()
+        lo_m = int((now - WALL_WINDOW_SEC) // 60) * 60
+        agg: dict[int, list] = {}
+        with self.lock:
+            b = self.bin
+            for m, row in self.minutes.items():
+                if m < lo_m:
+                    continue
+                for i, (bq, aq, c) in row.items():
+                    t = agg.get(i)
+                    if t is None:
+                        agg[i] = [bq, aq, c]
+                    else:
+                        t[0] += bq; t[1] += aq; t[2] += c
+        avg = {i: (v[0] / v[2], v[1] / v[2]) for i, v in agg.items() if v[2] > 0}
+        tot = [x + y for x, y in avg.values() if x + y > 0]
+        if len(tot) < 8:
+            return ""
+        med = statistics.median(tot)
+        if med <= 0:
+            return ""
+        pi = _fl(price, b)
+        d = _dec(b)
+        span = min(float(WALL_WINDOW_SEC), now - self.started_at)
+        span_txt = f"{int(span)}秒" if span < 60 else f"{span / 60:.0f}分钟"
+        below = sorted(((bq, i) for i, (bq, aq) in avg.items() if i < pi and bq > 0), reverse=True)[:2]
+        above = sorted(((aq, i) for i, (bq, aq) in avg.items() if i > pi and aq > 0), reverse=True)[:2]
+
+        def one(q: float, i: int) -> str:
+            mid = (i + 0.5) * b
+            return f"{_rng(i, b, d)}（量{q:.0f}，约为中位数的{q / med:.0f}倍，距现价{mid - price:+.{d}f}）"
+        parts = []
+        if below:
+            parts.append("买单 " + "、".join(one(q, i) for q, i in below))
+        if above:
+            parts.append("卖单 " + "、".join(one(q, i) for q, i in above))
+        if not parts:
+            return ""
+        return f"挂单墙(近{span_txt}平均，每格{b:g})：" + "；".join(parts)
+
+    def _vp_text(self, price: float, atr: float | None) -> str:
+        vp = self.profile()
+        if not vp:
+            return ""
+        vb = vp["bin"]
+        d = _dec(vb)
+        s = (f"成交量分布(近{vp['hours']}小时，每格{vb:g}，按1分钟K线估算)："
+             f"POC {vp['poc']:.{d}f}；价值区(70%成交量) {vp['val']:.{d}f}-{vp['vah']:.{d}f}")
+        hv = vp.get("_hvn") or []
+        if atr and atr > 0:
+            hv = [h for h in hv if abs((h[0] + 0.5) * vb - price) <= 3 * atr]
+        else:
+            hv = sorted(hv, key=lambda h: abs((h[0] + 0.5) * vb - price))
+        hv = hv[:3]
+        if hv:
+            s += "；现价上下3ATR内高成交量价位 " + "、".join(
+                f"{_rng(i, vb, d)}(占{pct:.1f}%)" for i, pct in hv)
+        return s
+
+    def ai_text(self, price: float | None, atr: float | None) -> str:
+        if not price:
+            return ""
+        parts = []
+        for fn in (lambda: self._wall_text(price), lambda: self._vp_text(price, atr)):
+            try:
+                t = fn()
+            except Exception:
+                t = ""
+            if t:
+                parts.append(t)
+        return "\n".join(parts)

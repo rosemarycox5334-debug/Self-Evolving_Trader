@@ -54,7 +54,7 @@
                                  lastValueVisible: false, crosshairMarkerVisible: false });
 
   let barTimes = new Set();
-  let lastM15Len = 0, lastM15T = 0, firstLoad = true;
+  let lastM15Len = 0, lastM15T = 0, firstLoad = true, lastBarT = 0;
 
   async function loadBars() {
     let d;
@@ -76,6 +76,7 @@
       }
     }
     if (d.forming) { m15c.update(d.forming); barTimes.add(d.forming.time); }
+    lastBarT = Math.max(lastM15T, d.forming ? d.forming.time : 0);
     if (d.forming_h1) h1c.update(d.forming_h1);
   }
 
@@ -176,6 +177,139 @@
     requestAnimationFrame(drawOverlay);
   }
   requestAnimationFrame(drawOverlay);
+
+  /* ---------- 挂单热力图 + 成交量分布（画在 K 线下面，K 线透明所以能透出来） ---------- */
+  const hv = $("m15Heat"), hctx = hv.getContext("2d");
+  let showHeat = localStorage.getItem("showHeat") !== "0";
+  let showVP = localStorage.getItem("showVP") !== "0";
+  let HEAT = null, heatBusy = false, heatSig = "";
+  const lerp = (a, b, t) => Math.round(a + (b - a) * t);
+
+  function applyHeatToggle() {
+    $("lgHeat").classList.toggle("off", !showHeat);
+    $("lgVp").classList.toggle("off", !showVP);
+    heatSig = "";
+  }
+
+  // 色阶上限：取所有格子挂单量的 95 分位，免得一堵大墙把别的都压暗
+  function calcScale(cols) {
+    const a = [];
+    for (const cells of cols.values()) for (const c of cells) a.push(Math.abs(c[1]));
+    if (!a.length) return 1;
+    a.sort((x, y) => x - y);
+    return a[Math.min(a.length - 1, Math.floor(a.length * 0.95))] || 1;
+  }
+
+  // 把所有列画成一张小图（一格一个像素），画到屏幕上时再拉伸，缩放拖动才不卡
+  function buildHeatImg() {
+    let t0 = Infinity, t1 = -Infinity, i0 = Infinity, i1 = -Infinity;
+    for (const [t, cells] of HEAT.cols) {
+      if (!cells.length) continue;
+      if (t < t0) t0 = t; if (t > t1) t1 = t;
+      for (const c of cells) { if (c[0] < i0) i0 = c[0]; if (c[0] > i1) i1 = c[0]; }
+    }
+    if (t0 === Infinity) return null;
+    const nC = Math.round((t1 - t0) / HEAT.colSec) + 1, nR = i1 - i0 + 1;
+    if (nC > 4000 || nR > 1500) return null;
+    const cv = document.createElement("canvas"); cv.width = nC; cv.height = nR;
+    const g = cv.getContext("2d"), img = g.createImageData(nC, nR), px = img.data;
+    for (const [t, cells] of HEAT.cols) {
+      const cx = Math.round((t - t0) / HEAT.colSec);
+      for (const [i, v] of cells) {
+        const o = ((i1 - i) * nC + cx) * 4;
+        const k = Math.pow(Math.min(1, Math.abs(v) / HEAT.scale), 0.6);
+        if (v > 0) { px[o] = lerp(14, 120, k); px[o + 1] = lerp(116, 255, k); px[o + 2] = lerp(144, 230, k); }
+        else { px[o] = lerp(140, 255, k); px[o + 1] = lerp(30, 130, k); px[o + 2] = lerp(70, 150, k); }
+        px[o + 3] = Math.round(255 * (0.08 + 0.62 * k));
+      }
+    }
+    g.putImageData(img, 0, 0);
+    return { cv, t0, nC, i0, i1 };
+  }
+
+  async function loadHeat() {
+    if (heatBusy) return;
+    heatBusy = true;
+    try {
+      const since = HEAT && HEAT.last ? HEAT.last - 2 * HEAT.colSec : 0;
+      const d = await (await fetch(`/api/heat?since=${since}`, { cache: "no-store" })).json();
+      if (d.booting) return;
+      if (!HEAT || d.key !== HEAT.key) {         // 第一次、换品种、换周期、服务重启：从头来
+        HEAT = { key: d.key, cols: new Map(), last: 0, ver: 0, img: null, ref: d.price || 0 };
+        if (since !== 0) { heatBusy = false; return loadHeat(); }   // 刚才只要了增量，现在要全量
+      }
+      HEAT.colSec = d.col_sec; HEAT.step = d.step; HEAT.bin = d.bin;
+      for (const c of d.cols) { HEAT.cols.set(c.t, c.c); if (c.t > HEAT.last) HEAT.last = c.t; }
+      HEAT.vp = d.vp; HEAT.depth = d.depth;
+      if (!HEAT.ref && d.price) HEAT.ref = d.price;
+      HEAT.scale = calcScale(HEAT.cols);
+      HEAT.img = buildHeatImg();
+      HEAT.ver++;
+    } catch { /* 下次再试 */ } finally { heatBusy = false; }
+  }
+
+  function drawHeat() {
+    requestAnimationFrame(drawHeat);
+    const box = hv.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+    const W = Math.round(box.width * dpr), H = Math.round(box.height * dpr);
+    const ts = m15.timeScale();
+    const on = HEAT && lastBarT && (showHeat || showVP);
+    let xc = null, spacing = 8, yA = null, yB = null;
+    if (on) {
+      xc = ts.timeToCoordinate(lastBarT);
+      const x0 = ts.logicalToCoordinate(0), x1 = ts.logicalToCoordinate(1);
+      if (x0 !== null && x1 !== null) spacing = x1 - x0;
+      yA = m15c.priceToCoordinate(HEAT.ref); yB = m15c.priceToCoordinate(HEAT.ref + 50 * (HEAT.bin || 1));
+    }
+    const f = v => v === null ? "n" : v.toFixed(1);
+    const sig = [W, H, on ? HEAT.ver : -1, f(xc), spacing.toFixed(2), f(yA), f(yB), showHeat, showVP].join("|");
+    if (sig === heatSig) return;               // 什么都没变就不重画
+    heatSig = sig;
+    if (hv.width !== W || hv.height !== H) { hv.width = W; hv.height = H; }
+    hctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    hctx.clearRect(0, 0, box.width, box.height);
+    if (!on || xc === null) return;
+    const paneW = box.width - m15.priceScale("right").width();
+    const paneH = box.height - ts.height();
+    hctx.save(); hctx.beginPath(); hctx.rect(0, 0, paneW, paneH); hctx.clip();
+    const X = t => xc + (((t - lastBarT) / HEAT.step) - 0.5) * spacing;
+    const bin = HEAT.bin;
+
+    if (showHeat && HEAT.img) {
+      const im = HEAT.img;
+      const xL = X(im.t0), xR = X(im.t0 + im.nC * HEAT.colSec);
+      const yT = m15c.priceToCoordinate((im.i1 + 1) * bin), yBt = m15c.priceToCoordinate(im.i0 * bin);
+      if (yT !== null && yBt !== null && xR > xL && yBt > yT) {
+        hctx.imageSmoothingEnabled = true;
+        hctx.drawImage(im.cv, xL, yT, xR - xL, yBt - yT);
+      }
+    }
+
+    if (showVP && HEAT.vp && HEAT.vp.rows.length) {
+      const vp = HEAT.vp, vb = vp.bin;
+      let vmax = 0; for (const r of vp.rows) if (r[1] > vmax) vmax = r[1];
+      const maxW = Math.min(190, paneW * 0.17);
+      for (const [i, v] of vp.rows) {
+        const yT = m15c.priceToCoordinate((i + 1) * vb), yBt = m15c.priceToCoordinate(i * vb);
+        if (yT === null || yBt === null) continue;
+        const mid = (i + 0.5) * vb, w = maxW * v / vmax;
+        hctx.fillStyle = (mid >= vp.val && mid <= vp.vah) ? "rgba(167,139,250,0.46)" : "rgba(167,139,250,0.20)";
+        hctx.fillRect(paneW - w, yT + 0.5, w, Math.max(1, yBt - yT - 1));
+      }
+      const yp = m15c.priceToCoordinate(vp.poc);
+      if (yp !== null) {
+        hctx.strokeStyle = "rgba(251,191,36,0.75)"; hctx.lineWidth = 1; hctx.setLineDash([5, 4]);
+        hctx.beginPath(); hctx.moveTo(0, yp); hctx.lineTo(paneW, yp); hctx.stroke(); hctx.setLineDash([]);
+        hctx.font = "600 10.5px JetBrains Mono, monospace";
+        const txt = `POC ${vp.poc.toFixed(2)}`, tw = hctx.measureText(txt).width;
+        hctx.fillStyle = "rgba(5,9,16,0.85)"; hctx.fillRect(paneW - tw - 14, yp - 8, tw + 10, 15);
+        hctx.fillStyle = "#fbbf24"; hctx.fillText(txt, paneW - tw - 9, yp + 3);
+      }
+    }
+    hctx.restore();
+  }
+  requestAnimationFrame(drawHeat);
+  applyHeatToggle();
 
   /* ---------------- 状态 ---------------- */
   let lastPrice = null, S = null;
@@ -542,7 +676,15 @@
         <div class="set-hint">每次决策给 AI 看多少张盈利卡 + 多少张亏损卡。</div>
         <div class="set-row"><label>订单流/期权辅助</label>
           <label class="switch"><input type="checkbox" id="setOF" ${CFG.orderflow ? "checked" : ""}><span class="slider"></span></label></div>
-        <div class="set-hint">勾选后，决策时取币安持仓量、主动买卖比、散户多空比、期权IV偏斜，拼成一句辅助信息发给 AI 参考（不是规则）。取不到的那类自动不发。</div></div>
+        <div class="set-hint">勾选后，决策时取币安持仓量、主动买卖比、散户多空比、期权墙/IV，再加上挂单墙和成交量分布，拼成几行只有数字的辅助信息发给 AI 参考（不是规则）。取不到的那类自动不发。</div></div>
+
+      <div class="card"><div class="card-h"><span class="card-t">CHART · 图上显示</span></div>
+        <div class="set-row"><label>挂单热力图</label>
+          <label class="switch"><input type="checkbox" id="setHeat" ${showHeat ? "checked" : ""}><span class="slider"></span></label></div>
+        <div class="set-hint">画在 K 线下面。青色是买单，红色是卖单，越亮挂单越多。币安不给历史挂单，从服务启动那刻起攒；只覆盖现价附近。</div>
+        <div class="set-row"><label>成交量分布</label>
+          <label class="switch"><input type="checkbox" id="setVP" ${showVP ? "checked" : ""}><span class="slider"></span></label></div>
+        <div class="set-hint">靠右的紫色横条，近 72 小时，按 1 分钟 K 线估算。金色虚线是 POC（成交最多的价位），亮条是 70% 价值区。</div></div>
 
       <div class="card"><div class="card-h"><span class="card-t">MODEL · 模型</span>
         <span class="muted small">${CFG.model && CFG.model.is_custom ? "自定义" : "默认网关"}</span></div>
@@ -580,6 +722,12 @@
     $("setOF").onchange = async () => {
       const r = await postCfg({ orderflow: $("setOF").checked });
       if (r) CFG = r.config;
+    };
+    $("setHeat").onchange = () => {
+      showHeat = $("setHeat").checked; localStorage.setItem("showHeat", showHeat ? "1" : "0"); applyHeatToggle();
+    };
+    $("setVP").onchange = () => {
+      showVP = $("setVP").checked; localStorage.setItem("showVP", showVP ? "1" : "0"); applyHeatToggle();
     };
     $("saveModel").onclick = async () => {
       const msg = $("modelMsg"); msg.textContent = "保存中…";
@@ -646,7 +794,8 @@
   $("fitBtn").onclick = () => m15.timeScale().scrollToRealTime();
   $("aiPill").onclick = async () => { try { await fetch("/api/toggle", { method: "POST" }); loadState(); } catch {} };
 
-  loadBars().then(loadState);
+  loadBars().then(() => { loadState(); loadHeat(); });
   setInterval(loadState, 1000);
   setInterval(loadBars, 2500);
+  setInterval(loadHeat, 3000);
 })();

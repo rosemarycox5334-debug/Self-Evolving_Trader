@@ -23,6 +23,7 @@ from sim.engine import EpisodeRunner
 from sim.ai_decider import AIDecider
 from sim.runner import _chart_data
 from . import binance_feed as F
+from . import heat as HEAT
 
 ROOT = C.ROOT
 LIVE_EP_DIR = ROOT / "episodes_live"
@@ -53,6 +54,7 @@ class LiveEngine:
         self.ai_task = ""
         self.error = ""
         self.orderflow_on = False               # 勾选：用订单流数据辅助判断
+        self.heat = HEAT.HeatFeed()             # 挂单热力图 + 成交量分布的数据源
         self.history: list[dict] = []          # 已结束的实盘局（新的在后）
         self.pending_labels: list[str] = []
         self.started = False
@@ -73,6 +75,7 @@ class LiveEngine:
         self.started = True
         D.H1_PROVIDER = self._h1_provider       # AI 提示词/经验卡/回放图都改用实时 H1
         self._bootstrap()
+        self.heat.start(self.symbol, self.price)
         threading.Thread(target=self._poll_loop, name="live-poll", daemon=True).start()
         threading.Thread(target=self._worker_loop, name="live-ai", daemon=True).start()
 
@@ -153,10 +156,17 @@ class LiveEngine:
         """勾选了订单流辅助才取；取不到返回空串，决策照常。"""
         if not self.orderflow_on:
             return ""
+        parts = []
         try:
-            return OF.snapshot(self.symbol, self.interval)
+            parts.append(OF.snapshot(self.symbol, self.interval))
         except Exception:
-            return ""
+            pass
+        try:
+            atr = float(self.m15["atr"].iloc[-1])
+            parts.append(self.heat.ai_text(self.price, atr))
+        except Exception:
+            pass
+        return "\n".join(p for p in parts if p)
 
     def stream_events(self):
         """SSE 生成器：先发快照，再按片段推增量。只比较长度，不排队，断线重连也不会乱。"""
@@ -365,6 +375,7 @@ class LiveEngine:
         if req["symbol"] == self.symbol and req["interval"] == self.interval:
             return
         self._abandon(f"切换到 {req['symbol']} {req['interval']}")
+        old_symbol = self.symbol
         self.symbol = req["symbol"]
         self.interval = req["interval"]
         self.high_interval = C.set_timeframe(req["interval"])
@@ -376,6 +387,8 @@ class LiveEngine:
                                "phase": "", "done": True}
             self.stream_cond.notify_all()
         self._bootstrap()
+        if self.symbol != old_symbol:          # 只换周期时，挂单和成交量数据不受影响
+            self.heat.set_symbol(self.symbol, self.price)
 
     # ---------------- 一局结束 ----------------
     def _finalize(self, r: EpisodeRunner):
@@ -507,6 +520,14 @@ class LiveEngine:
                                                              df["low"], df["close"], df["ema20"])]
             return {"m15": pack(m), "h1": pack(h),
                     "forming": self.forming, "forming_h1": self.forming_h1}
+
+    def heat_payload(self, since: int = 0) -> dict:
+        """页面画挂单热力图和成交量分布用。只给图上能看到的那段时间。"""
+        with self.lock:
+            m = self.m15
+            first = int(m["time"].iloc[-min(400, len(m))])
+            tf, price = self.tf_sec, self.price
+        return self.heat.payload(tf, max(int(since or 0), first), price)
 
     def trace(self) -> dict:
         with self.lock:
