@@ -35,6 +35,17 @@ def run_one(episode_id: str | None = None, seed: int | None = None,
     meta["chart"] = _chart_data(df, ep)
     path = store.save_episode(ep, meta)
 
+    # 三重障碍标签：成交局落盘后补算客观复盘标签（程序算,不靠AI）
+    if ep.result_R is not None:
+        from . import labels as LAB, config as _C
+        import json as _json
+        ep_dict = store.load_episode(episode_id)
+        lab = LAB.compute_labels(ep_dict, df)
+        if lab:
+            ep_dict["labels"] = lab
+            (_C.EPISODES_DIR / f"{episode_id}.json").write_text(
+                _json.dumps(ep_dict, ensure_ascii=False, indent=2), encoding="utf-8")
+
     # 抽卡入库：只有训练期且有结果的局才写卡（save_cards 内会按需触发压缩）
     n_cards = 0
     if write_cards and train_only and ep.result_R is not None:
