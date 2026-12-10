@@ -68,10 +68,8 @@ class AIDecider:
         atr = float(warmup["atr"].iloc[-1])
         min_width = C.MIN_TP1_ATR * atr          # 区间上下价距离至少这么宽（点数）
         # 程序先算好"至少间隔多少点"，直接写进提示词，AI 不用自己估 ATR。
-        system, user = P.build_plan_prompt(warmup, min_gap=min_width, atr=atr)
-        ox = self._extra("plan")
-        if ox:
-            user = user + "\n\n【订单流/期权辅助（参考，不是规则）】\n" + ox
+        system, user = P.build_plan_prompt(warmup, min_gap=min_width, atr=atr,
+                                           extra=self._extra("plan"))       # 辅助数据放在最新K线之前
 
         self._begin_turn("plan")
         try:
@@ -149,11 +147,8 @@ class AIDecider:
         min_tp1_pts = C.MIN_TP1_ATR * atr        # 程序先算好 TP1 至少离入场多少点
         # 把"至少多少点"直接写进提示词，AI 不用自己估 ATR。
         system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text,
-                                             min_tp1_pts=min_tp1_pts, atr=atr)
-        ox = self._extra("decide")
-        if ox:
-            user = user + "\n\n【订单流/期权辅助（参考，不是规则）】\n" + ox
-
+                                             min_tp1_pts=min_tp1_pts, atr=atr,
+                                             extra=self._extra("decide"))   # 辅助数据放在最新K线之前
         self._begin_turn("decide")
         d, raw = self._ask_json(system, user, self.mtd, "decide")
         # TP1 最小 ATR 校验：不够就把实情打回去，让 AI 重挑 tp1

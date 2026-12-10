@@ -93,7 +93,7 @@ PLAN_SYSTEM = """你是价格行为交易分析师。下面给你两个周期的
 
 
 def build_plan_prompt(warmup: pd.DataFrame, min_gap: float = 0.0,
-                      atr: float = 0.0) -> tuple[str, str]:
+                      atr: float = 0.0, extra: str = "") -> tuple[str, str]:
     base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
     system = (PLAN_SYSTEM.replace("H1", high).replace("M15", base)
               .replace("{MIN_TP1_ATR}", f"{C.MIN_TP1_ATR:g}")
@@ -108,6 +108,8 @@ def build_plan_prompt(warmup: pd.DataFrame, min_gap: float = 0.0,
                      f"达不到就别画区间，判铁丝网给 skip 跳过。")
     if h1:
         parts.append(f"【大周期 {high}（已收盘，定大方向；0=最新已收盘的K线）】\n" + h1)
+    if extra:      # 辅助数据放在最新 K 线之前
+        parts.append("【辅助数据（订单流/期权/挂单墙/成交量分布，参考，不是规则）】\n" + extra)
     parts.append(f"【当前周期 {base}（0=最新）】\n" + bars_to_text(warmup, C.CONTEXT_BARS))
     return system, "\n\n".join(parts)
 
@@ -154,7 +156,7 @@ DECIDE_SYSTEM = """你是价格行为交易分析师，正在逐根 K 线做决�
 
 def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
                         cards_text: str, min_tp1_pts: float = 0.0,
-                        atr: float = 0.0) -> tuple[str, str]:
+                        atr: float = 0.0, extra: str = "") -> tuple[str, str]:
     """每次把全部 seed 资料放进 system，让模型自己判周期。
     cycle 只用于选经验卡（卡仍按模型上一根报告的周期发）。"""
     base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
@@ -173,6 +175,8 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
     if h1:
         parts.append(f"【大周期 {high}（已收盘，定大方向；0=最新已收盘的K线）】\n" + h1)
     parts.append("【当前持仓/挂单状态】\n" + state_text)
+    if extra:      # 辅助数据放在最新 K 线之前，最新行情仍然在最底部（注意力最高的位置）
+        parts.append("【辅助数据（订单流/期权/挂单墙/成交量分布，参考，不是规则）】\n" + extra)
     parts.append(f"【当前周期 {base}（0=最新）】\n" + bars_to_text(ctx, C.CONTEXT_BARS))
     user = "\n\n".join(parts)
     return system, user

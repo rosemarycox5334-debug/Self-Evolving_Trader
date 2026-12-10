@@ -12,13 +12,18 @@
 给 AI 的文本只有数字和中性描述，不下结论。取不到的部分自动跳过。
 """
 from __future__ import annotations
+import json
 import math
+import os
 import statistics
 import threading
 import time
 from collections import defaultdict
+from pathlib import Path
 
 from . import binance_feed as F
+
+CACHE_FILE = Path(__file__).resolve().parent / ".heat_cache.jsonl"   # 挂单分钟桶存盘（已 gitignore）
 
 DEPTH_SEC = 10            # 取挂单快照的间隔（秒）
 KLINE_SEC = 30            # 刷新 1 分钟 K 线的间隔（秒）
@@ -120,8 +125,11 @@ def vp_calc(bars: list[tuple], b0: float, hours: int = VP_HOURS) -> dict | None:
 # ---------------- 数据源 ----------------
 
 class HeatFeed:
-    def __init__(self):
+    def __init__(self, cache_path: Path | None = CACHE_FILE):
         self.lock = threading.RLock()
+        self.cache_path = cache_path          # None = 不存盘（测试用）
+        self._file_lock = threading.Lock()
+        self._persisted: set[int] = set()     # 已经写进文件的分钟
         self.symbol = ""
         self.bin = 1.0
         self.gen = 0
@@ -147,7 +155,7 @@ class HeatFeed:
             self._threads.append(t)
 
     def set_symbol(self, symbol: str, price: float):
-        """换品种：清空所有数据，重新攒。"""
+        """换品种：清空内存里的数据，再从存盘文件读回这个品种之前攒的。"""
         with self.lock:
             self.symbol = symbol
             self.bin = nice_bin(price) if price and price > 0 else 1.0
@@ -158,11 +166,94 @@ class HeatFeed:
             self.started_at = time.time()
             self._need_backfill = True
             self._vp_cache = {}
+            self._persisted = set()
             self.error = ""
+        try:
+            self._load_cache(symbol)
+        except Exception as e:                  # 读不出来不影响使用，只是重新攒
+            self.error = f"读取存盘的挂单数据失败：{e}"
+
+    # ---- 存盘 / 读回 ----
+    def _load_cache(self, symbol: str):
+        p = self.cache_path
+        if p is None or not p.exists():
+            return
+        cut = time.time() - HEAT_KEEP_H * 3600
+        now_min = int(time.time() // 60) * 60
+        recs = []
+        with self._file_lock:
+            with p.open(encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if d.get("s") == symbol and cut <= d.get("m", 0) < now_min:
+                        recs.append(d)
+        if not recs:
+            return
+        b_saved = float(recs[-1].get("b", 0) or 0)       # 用最近一次存的格子大小，免得价格变了格子对不上
+        with self.lock:
+            if b_saved <= 0 or not (0.25 <= b_saved / self.bin <= 4):
+                return                                    # 差太多就不用，重新攒
+            self.bin = b_saved
+            for d in recs:
+                if float(d.get("b", 0) or 0) != b_saved:
+                    continue
+                m = int(d["m"])
+                if m in self.minutes:
+                    continue
+                self.minutes[m] = {int(i): [float(bq), float(aq), int(c)] for i, bq, aq, c in d["c"]}
+                self._persisted.add(m)
+
+    def _persist_new(self):
+        """把已经走完的分钟桶追加写进文件（当前这一分钟还在攒，先不写）。"""
+        p = self.cache_path
+        if p is None:
+            return
+        cur = int(time.time() // 60) * 60
+        with self.lock:
+            gen, sym, b = self.gen, self.symbol, self.bin
+            todo = sorted((m, [[i, round(v[0], 3), round(v[1], 3), v[2]] for i, v in row.items()])
+                          for m, row in self.minutes.items()
+                          if m < cur and m not in self._persisted)
+        if not todo or not sym:
+            return
+        text = "".join(json.dumps({"s": sym, "b": b, "m": m, "c": c}, separators=(",", ":")) + "\n"
+                       for m, c in todo)
+        with self._file_lock:
+            with p.open("a", encoding="utf-8") as f:
+                f.write(text)
+        with self.lock:
+            if gen == self.gen:                           # 中途换了品种就别标记了
+                self._persisted.update(m for m, _ in todo)
+
+    def _compact_cache(self):
+        """去掉文件里太老的行，免得文件一直变大。"""
+        p = self.cache_path
+        if p is None or not p.exists():
+            return
+        cut = time.time() - HEAT_KEEP_H * 3600
+        with self._file_lock:
+            keep = []
+            with p.open(encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        if json.loads(line).get("m", 0) >= cut:
+                            keep.append(line)
+                    except ValueError:
+                        continue
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text("".join(keep), encoding="utf-8")
+            os.replace(tmp, p)
 
     # ---- 后台线程 ----
     def _depth_loop(self):
         n = 0
+        try:
+            self._compact_cache()
+        except Exception:
+            pass
         while True:
             t0 = time.time()
             try:
@@ -175,6 +266,9 @@ class HeatFeed:
                 n += 1
                 if n % 6 == 0:
                     self._prune()
+                    self._persist_new()
+                if n % 2160 == 0:                         # 大约每 6 小时整理一次文件
+                    self._compact_cache()
             except Exception as e:
                 self.error = f"挂单数据取不到：{e}"
             time.sleep(max(1.0, DEPTH_SEC - (time.time() - t0)))

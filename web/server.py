@@ -14,14 +14,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from web.live import LiveEngine
+from web.live import LiveEngine, saved_market
 
 STATIC = Path(__file__).resolve().parent / "static"
 VIZ = ROOT / "viz"
 PORT = 8777
 
 app = FastAPI(title="Self-Evolving Trader Live")
-engine = LiveEngine("XAUUSDT")
+engine = LiveEngine(*saved_market())      # 上次用的品种和周期；第一次用默认的 XAUUSDT 15m
 
 
 @app.on_event("startup")

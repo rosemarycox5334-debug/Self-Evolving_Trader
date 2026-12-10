@@ -9,6 +9,7 @@ from __future__ import annotations
 import collections
 import dataclasses
 import json
+import os
 import threading
 import time
 import traceback
@@ -34,8 +35,32 @@ POLL_SEC = 1.5
 MAX_CATCHUP = 8          # 暂停后恢复时，积压超过这么多根就放弃当前局重新开局
 
 
+SETTINGS_FILE = Path(__file__).resolve().parent / ".live_settings.json"   # 设置页的值存盘（已 gitignore）
+
+
+def load_settings(path: Path | None = SETTINGS_FILE) -> dict:
+    try:
+        d = json.loads(path.read_text(encoding="utf-8")) if path else {}
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def saved_market(path: Path | None = SETTINGS_FILE) -> tuple[str, str]:
+    """上次用的品种和周期；没有或不合法就用默认。"""
+    s = load_settings(path)
+    sym, iv = str(s.get("symbol", "XAUUSDT")).upper().strip(), s.get("interval", "15m")
+    if not (3 <= len(sym) <= 20 and sym.isalnum()):
+        sym = "XAUUSDT"
+    if iv not in C.TF_PAIR:
+        iv = "15m"
+    return sym, iv
+
+
 class LiveEngine:
-    def __init__(self, symbol: str = "XAUUSDT", interval: str = "15m"):
+    def __init__(self, symbol: str = "XAUUSDT", interval: str = "15m",
+                 settings_path: Path | None = SETTINGS_FILE, heat_cache: Path | None = HEAT.CACHE_FILE):
+        self.settings_path = settings_path       # None = 不存盘（测试用）
         self.symbol = symbol
         self.interval = interval
         self.high_interval = C.set_timeframe(interval)
@@ -55,7 +80,8 @@ class LiveEngine:
         self.error = ""
         self.orderflow_on = False               # 勾选：用订单流/期权数据辅助判断
         self.heat_ai_on = False                 # 勾选：把挂单热力图/成交量分布的数字发给 AI
-        self.heat = HEAT.HeatFeed()             # 挂单热力图 + 成交量分布的数据源
+        self._restore_settings()                # 读回上次设置页存的值（没有就用默认）
+        self.heat = HEAT.HeatFeed(cache_path=heat_cache)   # 挂单热力图 + 成交量分布的数据源
         self.history: list[dict] = []          # 已结束的实盘局（新的在后）
         self.pending_labels: list[str] = []
         self.started = False
@@ -316,6 +342,37 @@ class LiveEngine:
         self.runner = None
         self.queue.clear()
 
+    # ---------------- 设置存盘 ----------------
+    def _restore_settings(self):
+        s = load_settings(self.settings_path)
+        if not s:
+            return
+        self.orderflow_on = bool(s.get("orderflow", False))
+        self.heat_ai_on = bool(s.get("heat_ai", False))
+        try:
+            if "atr_mult" in s:
+                C.ATR_MULT = max(0.1, min(3.0, float(s["atr_mult"])))
+            if "min_tp1_atr" in s:
+                C.MIN_TP1_ATR = max(0.0, min(10.0, float(s["min_tp1_atr"])))
+            if "cards_per_side" in s:
+                C.CARDS_PER_SIDE = max(1, min(60, int(s["cards_per_side"])))
+        except (TypeError, ValueError):
+            pass
+
+    def _save_settings(self):
+        if not self.settings_path:
+            return
+        data = {"symbol": self.symbol, "interval": self.interval,
+                "orderflow": self.orderflow_on, "heat_ai": self.heat_ai_on,
+                "atr_mult": C.ATR_MULT, "min_tp1_atr": C.MIN_TP1_ATR,
+                "cards_per_side": C.CARDS_PER_SIDE}
+        try:
+            tmp = self.settings_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.settings_path)
+        except OSError as e:
+            self.error = f"设置没能存盘：{e}"
+
     # ---------------- 切换品种 / 周期 ----------------
     def get_config(self) -> dict:
         return {
@@ -355,6 +412,8 @@ class LiveEngine:
             if not r.get("ok"):
                 return r
             changed.append("品种/周期")
+        if changed:
+            self._save_settings()
         return {"ok": True, "changed": changed, "config": self.get_config()}
 
     def request_switch(self, symbol: str | None, interval: str | None) -> dict:
@@ -393,6 +452,7 @@ class LiveEngine:
         self._bootstrap()
         if self.symbol != old_symbol:          # 只换周期时，挂单和成交量数据不受影响
             self.heat.set_symbol(self.symbol, self.price)
+        self._save_settings()                  # 品种/周期真正切过去了，才存盘
 
     # ---------------- 一局结束 ----------------
     def _finalize(self, r: EpisodeRunner):
