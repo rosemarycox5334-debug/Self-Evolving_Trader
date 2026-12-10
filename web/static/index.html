@@ -1,0 +1,170 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Self-Evolving Trader · 实战</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/style.css?v=5" />
+  <script src="/static/vendor/lightweight-charts.js"></script>
+</head>
+<body>
+  <div class="bg-layers" aria-hidden="true">
+    <div class="bg-aurora"></div>
+    <canvas id="glyphCanvas" class="bg-canvas"></canvas>
+    <canvas id="neuralCanvas" class="bg-canvas"></canvas>
+    <div class="bg-grid"></div>
+    <div class="bg-scan"></div>
+    <div class="bg-vignette"></div>
+  </div>
+
+  <div class="app">
+    <!-- ============ 顶栏 ============ -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">λ<span class="brand-ring"></span></div>
+        <div class="brand-text">
+          <h1>SELF-EVOLVING&nbsp;TRADER</h1>
+          <p>价格行为 · 经验进化 · 实时推演</p>
+        </div>
+      </div>
+
+      <div class="ticker">
+        <div class="sym-pick">
+          <div class="sym-row">
+            <select id="symSel" class="sel sel-sym" title="品种"></select>
+            <select id="tfSel" class="sel sel-tf" title="周期"></select>
+          </div>
+          <span class="sym-sub">BINANCE · PERP<span id="hiTf"></span></span>
+        </div>
+        <div class="price" id="price">—</div>
+      </div>
+
+      <div class="top-right">
+        <button class="ai-pill" id="aiPill" title="点击暂停 / 继续 AI">
+          <i class="ai-dot"></i>
+          <span class="ai-main" id="aiMain">连接中</span>
+          <span class="ai-sub" id="aiSub">—</span>
+        </button>
+        <div class="countdown" title="距本根 M15 收盘">
+          <svg viewBox="0 0 44 44" class="cd-ring">
+            <circle cx="22" cy="22" r="19" class="cd-track" />
+            <circle cx="22" cy="22" r="19" class="cd-prog" id="cdProg" />
+          </svg>
+          <div class="cd-text">
+            <span class="cd-num" id="cdNum">--:--</span>
+            <span class="cd-label" id="cdLabel">本根收盘</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- ============ 主区 ============ -->
+    <main class="main" id="main">
+      <section class="left">
+        <div class="panel chart-panel" id="m15Panel">
+          <span class="hud tl"></span><span class="hud tr"></span><span class="hud bl"></span><span class="hud br"></span>
+          <div class="panel-head">
+            <div class="ph-title"><span class="ph-tag" id="baseTag">M15</span>主图</div>
+            <div class="legend">
+              <span><i style="--c:var(--ema)"></i>EMA20</span>
+              <span><i style="--c:var(--res)"></i>阻力</span>
+              <span><i style="--c:var(--sup)"></i>支撑</span>
+              <span><i style="--c:var(--entry)"></i>入场</span>
+              <span><i style="--c:var(--sl)"></i>止损</span>
+              <span><i style="--c:var(--tp)"></i>止盈</span>
+              <span><b class="vl" style="--c:var(--ev-order)"></b>下单</span>
+              <span><b class="vl" style="--c:var(--ev-fill)"></b>成交</span>
+              <span><b class="vl" style="--c:var(--ev-exit)"></b>出场</span>
+            </div>
+            <div class="ph-actions">
+              <button class="icon-btn" id="fitBtn" title="回到最新一根">
+                <svg viewBox="0 0 24 24"><path d="M5 12h11"/><path d="m12 7 5 5-5 5"/><path d="M20 5v14"/></svg>最新
+              </button>
+              <button class="icon-btn" id="sideBtn" title="收起 / 展开右栏">
+                <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>侧栏
+              </button>
+            </div>
+          </div>
+          <div class="chart-box">
+            <div class="chart" id="m15Chart"></div>
+            <canvas class="overlay" id="m15Overlay"></canvas>
+          </div>
+        </div>
+
+        <div class="panel chart-panel h1-panel" id="h1Panel">
+          <span class="hud tl"></span><span class="hud tr"></span><span class="hud bl"></span><span class="hud br"></span>
+          <div class="panel-head">
+            <div class="ph-title"><span class="ph-tag ph-tag-2" id="highTag">H1</span>大方向</div>
+            <div class="ph-actions">
+              <button class="icon-btn icon-only" id="h1Btn" title="折叠 / 展开 H1">
+                <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </div>
+          </div>
+          <div class="chart-box">
+            <div class="chart" id="h1Chart"></div>
+          </div>
+        </div>
+
+        <div class="summary-line" id="summaryLine">
+          <span class="sl-tag">最近决策</span><span id="summaryText">等待第一次决策…</span>
+          <a class="attrib" href="https://www.tradingview.com/" target="_blank" rel="noopener">Charts · TradingView</a>
+        </div>
+      </section>
+
+      <aside class="panel side" id="side">
+        <span class="hud tl"></span><span class="hud tr"></span><span class="hud bl"></span><span class="hud br"></span>
+        <nav class="tabs" id="tabs">
+          <span class="tab-thumb" id="tabThumb"></span>
+          <button class="tab active" data-tab="decision">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>决策
+          </button>
+          <button class="tab" data-tab="position">
+            <svg viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5-9-5z"/><path d="m3 13 9 5 9-5"/></svg>持仓<i class="tab-dot" id="posDot"></i>
+          </button>
+          <button class="tab" data-tab="timeline">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>时间线
+          </button>
+          <button class="tab" data-tab="full">
+            <svg viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/></svg>全文
+          </button>
+        </nav>
+        <div class="tab-body">
+          <div class="tab-page active" id="tab-decision">
+            <div id="decCards"></div>
+            <section class="stream-box" id="streamBox">
+              <div class="stream-head">
+                <span class="eq" id="streamEq"><i></i><i></i><i></i><i></i></span>
+                <span class="st-title">AI 实时分析</span>
+                <span class="st-sub" id="streamSub">等待下一根</span>
+              </div>
+              <div class="stream-pane" id="streamPane">
+                <div class="stream-empty" id="streamEmpty">每根 K 线收盘时，AI 的思考和分析会在这里逐字出现。</div>
+              </div>
+            </section>
+          </div>
+          <div class="tab-page" id="tab-position"></div>
+          <div class="tab-page" id="tab-timeline"></div>
+          <div class="tab-page" id="tab-full">
+            <div class="full-head">
+              <span class="muted">最近一次发给 AI 的内容</span>
+              <button class="icon-btn" id="traceBtn">
+                <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v5h-5"/></svg>刷新
+              </button>
+            </div>
+            <div id="traceBody" class="muted small">点"刷新"加载</div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="/static/bg.js?v=1"></script>
+  <script src="/static/app.js?v=5"></script>
+</body>
+</html>

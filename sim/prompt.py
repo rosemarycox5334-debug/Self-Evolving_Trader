@@ -89,13 +89,15 @@ PLAN_SYSTEM = """你是价格行为交易分析师。下面给你两个周期的
 
 
 def build_plan_prompt(warmup: pd.DataFrame) -> tuple[str, str]:
-    system = PLAN_SYSTEM + "\n\n【全部参考资料（五个周期都在里面，自己判断是哪个）】\n" + all_seed()
-    m15_close = int(warmup["time"].iloc[-1]) + 900
+    base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
+    system = (PLAN_SYSTEM.replace("H1", high).replace("M15", base)
+              + "\n\n【全部参考资料（五个周期都在里面，自己判断是哪个）】\n" + all_seed())
+    m15_close = int(warmup["time"].iloc[-1]) + C.BASE_TF_SEC
     h1 = h1_text(m15_close)
     parts = []
     if h1:
-        parts.append("【大周期 H1（已收盘，定大方向；0=最新已收盘的H1）】\n" + h1)
-    parts.append("【当前周期 M15（0=最新）】\n" + bars_to_text(warmup, C.CONTEXT_BARS))
+        parts.append(f"【大周期 {high}（已收盘，定大方向；0=最新已收盘的K线）】\n" + h1)
+    parts.append(f"【当前周期 {base}（0=最新）】\n" + bars_to_text(warmup, C.CONTEXT_BARS))
     return system, "\n\n".join(parts)
 
 
@@ -142,16 +144,18 @@ def build_decide_prompt(ctx: pd.DataFrame, state_text: str, cycle: str,
                         cards_text: str) -> tuple[str, str]:
     """每次把全部 seed 资料放进 system，让模型自己判周期。
     cycle 只用于选经验卡（卡仍按模型上一根报告的周期发）。"""
-    system = DECIDE_SYSTEM + "\n\n【全部参考资料（五个周期都在，自己判断当前是哪个）】\n" + all_seed()
+    base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
+    system = (DECIDE_SYSTEM.replace("H1", high).replace("M15", base)
+              + "\n\n【全部参考资料（五个周期都在，自己判断当前是哪个）】\n" + all_seed())
     parts = []
     if cards_text:
         parts.append("【过去的例子，有赢有亏，只说明当时发生了什么，不保证现在也一样】\n" + cards_text)
-    m15_close = int(ctx["time"].iloc[-1]) + 900
+    m15_close = int(ctx["time"].iloc[-1]) + C.BASE_TF_SEC
     h1 = h1_text(m15_close)
     if h1:
-        parts.append("【大周期 H1（已收盘，定大方向；0=最新已收盘的H1）】\n" + h1)
+        parts.append(f"【大周期 {high}（已收盘，定大方向；0=最新已收盘的K线）】\n" + h1)
     parts.append("【当前持仓/挂单状态】\n" + state_text)
-    parts.append("【当前周期 M15（0=最新）】\n" + bars_to_text(ctx, C.CONTEXT_BARS))
+    parts.append(f"【当前周期 {base}（0=最新）】\n" + bars_to_text(ctx, C.CONTEXT_BARS))
     user = "\n\n".join(parts)
     return system, user
 

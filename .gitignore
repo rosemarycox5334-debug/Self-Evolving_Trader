@@ -17,3 +17,7 @@ knowledge/cards/*.jsonl
 
 # 鍥炴斁鍣ㄩ噷涓存椂澶嶅埗鐨勫眬鏁版嵁锛堣繍琛屼骇鐗╋級
 viz/ep_*.json
+
+# 实盘运行产物
+episodes_live/
+knowledge/cards_live/

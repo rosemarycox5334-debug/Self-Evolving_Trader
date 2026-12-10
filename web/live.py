@@ -1,0 +1,463 @@
+"""实盘引擎：币安实时 K 线 → 和回测同一个 EpisodeRunner 逐根推进 → 模拟成交。
+
+- 只把已收盘的 M15/H1 交给 AI（正在走的那根只给页面画图）。
+- AI 只在每根 M15 收盘时调用一次。
+- 不真下单：挂单/成交/止盈止损都按收盘 K 线模拟，规则与回测完全一致。
+- 读回测攒下的经验卡给 AI 参考；实盘结果写进单独的 cards_live / episodes_live。
+"""
+from __future__ import annotations
+import collections
+import dataclasses
+import json
+import threading
+import time
+import traceback
+from pathlib import Path
+
+import pandas as pd
+
+from sim import config as C, data as D, cards as CARDS, labels as LAB
+from sim.engine import EpisodeRunner
+from sim.ai_decider import AIDecider
+from sim.runner import _chart_data
+from . import binance_feed as F
+
+ROOT = C.ROOT
+LIVE_EP_DIR = ROOT / "episodes_live"
+LIVE_CARDS_DIR = ROOT / "knowledge" / "cards_live"
+BOOT_M15 = 600
+BOOT_H1 = 300
+POLL_SEC = 1.5
+MAX_CATCHUP = 8          # 暂停后恢复时，积压超过这么多根就放弃当前局重新开局
+
+
+class LiveEngine:
+    def __init__(self, symbol: str = "XAUUSDT", interval: str = "15m"):
+        self.symbol = symbol
+        self.interval = interval
+        self.high_interval = C.set_timeframe(interval)
+        self.tf_sec = C.TF_SECONDS[interval]
+        self.lock = threading.RLock()
+        self.m15: pd.DataFrame | None = None
+        self.h1: pd.DataFrame | None = None
+        self.forming: dict | None = None
+        self.forming_h1: dict | None = None
+        self.price: float | None = None
+        self.queue: collections.deque[int] = collections.deque()
+        self.runner: EpisodeRunner | None = None
+        self.ai: AIDecider | None = None
+        self.paused = False
+        self.ai_busy = False
+        self.ai_task = ""
+        self.error = ""
+        self.history: list[dict] = []          # 已结束的实盘局（新的在后）
+        self.pending_labels: list[str] = []
+        self.started = False
+        # 流式：当前这次 AI 调用的思考/正文缓冲 + 历史段落（SSE 推给页面）
+        self.stream_cond = threading.Condition(self.lock)
+        self.stream_seq = 0
+        self.stream_cur = {"id": 0, "reasoning": "", "content": "", "t": 0, "phase": "", "done": True}
+        self.stream_log: list[dict] = []       # 过去几段，新的在后
+        self.switch_req: dict | None = None     # 待处理的切换请求
+        LIVE_EP_DIR.mkdir(parents=True, exist_ok=True)
+        LIVE_CARDS_DIR.mkdir(parents=True, exist_ok=True)
+        self._load_history()
+
+    # ---------------- 启动 ----------------
+    def start(self):
+        if self.started:
+            return
+        self.started = True
+        D.H1_PROVIDER = self._h1_provider       # AI 提示词/经验卡/回放图都改用实时 H1
+        self._bootstrap()
+        threading.Thread(target=self._poll_loop, name="live-poll", daemon=True).start()
+        threading.Thread(target=self._worker_loop, name="live-ai", daemon=True).start()
+
+    def _bootstrap(self):
+        while True:
+            try:
+                m, fm = F.klines(self.symbol, self.interval, BOOT_M15)
+                h, fh = F.klines(self.symbol, self.high_interval, BOOT_H1)
+                with self.lock:
+                    self.m15 = F.add_indicators(m, self.interval)
+                    self.h1 = F.add_indicators(h, self.high_interval)
+                    self.forming, self.forming_h1 = fm, fh
+                    self.price = fm["close"] if fm else float(self.m15["close"].iloc[-1])
+                    self.error = ""
+                return
+            except Exception as e:
+                self.error = f"行情连接失败：{e}"
+                time.sleep(5)
+
+    def _h1_provider(self, m15_close_time: int, n: int | None):
+        h = self.h1
+        hi_sec = C.TF_SECONDS[self.high_interval]
+        closed = h[h["time"] + hi_sec <= m15_close_time]
+        if n:
+            closed = closed.tail(n)
+        return closed.reset_index(drop=True)
+
+    # ---------------- 流式：AI 边想边推 ----------------
+    def _make_sink(self, phase: str):
+        with self.stream_cond:
+            self.stream_seq += 1
+            self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "",
+                               "t": int(time.time()), "phase": phase, "done": False}
+            self.ai_busy = True
+            self.ai_task = "开局判周期" if phase == "plan" else "逐根决策"
+            self.stream_cond.notify_all()
+        def sink(piece: str, kind: str):
+            with self.stream_cond:
+                if kind == "reasoning":
+                    self.stream_cur["reasoning"] += piece
+                else:
+                    self.stream_cur["content"] += piece
+                self.stream_cond.notify_all()
+        return sink
+
+    def _flush_stream(self):
+        with self.stream_cond:
+            cur = self.stream_cur
+            cur["done"] = True
+            if cur["reasoning"] or cur["content"]:
+                self.stream_log.append(dict(cur))
+                self.stream_log = self.stream_log[-12:]
+            self.stream_cond.notify_all()
+
+    def stream_events(self):
+        """SSE 生成器：先发快照，再按片段推增量。只比较长度，不排队，断线重连也不会乱。"""
+        def ev(name, data):
+            return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        with self.stream_cond:
+            log = [dict(x) for x in self.stream_log[-6:]]
+            cur = dict(self.stream_cur)
+        yield ev("snapshot", {"log": log, "cur": cur})
+        cid, r_len, c_len, done = cur["id"], len(cur["reasoning"]), len(cur["content"]), cur["done"]
+        idle = 0
+        while True:
+            with self.stream_cond:
+                self.stream_cond.wait(timeout=1.0)
+                cur = dict(self.stream_cur)
+            if cur["id"] != cid:
+                yield ev("start", cur)
+                cid, r_len, c_len, done = cur["id"], len(cur["reasoning"]), len(cur["content"]), cur["done"]
+                idle = 0
+                continue
+            out = {}
+            if len(cur["reasoning"]) > r_len:
+                out["reasoning"] = cur["reasoning"][r_len:]; r_len = len(cur["reasoning"])
+            if len(cur["content"]) > c_len:
+                out["content"] = cur["content"][c_len:]; c_len = len(cur["content"])
+            if out:
+                out["id"] = cid
+                yield ev("delta", out)
+                idle = 0
+            if cur["done"] and not done:
+                done = True
+                yield ev("end", {"id": cid})
+            idle += 1
+            if idle >= 15:
+                idle = 0
+                yield ": ping\n\n"
+
+    # ---------------- 行情轮询 ----------------
+    def _poll_loop(self):
+        h1_tick = 0
+        step = self.tf_sec
+        while True:
+            try:
+                self._apply_switch()
+                m, fm = F.klines(self.symbol, self.interval, 8)
+                new_idx = []
+                with self.lock:
+                    last_t = int(self.m15["time"].iloc[-1])
+                    fresh = m[m["time"] > last_t]
+                    if len(fresh):
+                        if int(fresh["time"].iloc[0]) - last_t > step:   # 断档太久：补抓
+                            m, fm = F.klines(self.symbol, self.interval, 200)
+                            fresh = m[m["time"] > last_t]
+                        start = len(self.m15)
+                        base = self.m15[["time", "open", "high", "low", "close", "tick_volume"]]
+                        self.m15 = F.add_indicators(pd.concat([base, fresh], ignore_index=True), self.interval)
+                        new_idx = list(range(start, len(self.m15)))
+                    self.forming = fm
+                    if fm:
+                        self.price = fm["close"]
+                    self.error = ""
+                if new_idx or h1_tick <= 0:
+                    h, fh = F.klines(self.symbol, self.high_interval, BOOT_H1)
+                    with self.lock:
+                        self.h1 = F.add_indicators(h, self.high_interval)
+                        self.forming_h1 = fh
+                    h1_tick = 20
+                h1_tick -= 1
+                if new_idx:
+                    with self.lock:
+                        self.queue.extend(new_idx)
+                    self._check_labels()
+            except Exception as e:
+                self.error = f"行情轮询出错：{e}"
+            time.sleep(POLL_SEC)
+
+    # ---------------- AI 决策线程 ----------------
+    def _worker_loop(self):
+        while True:
+            try:
+                if self.paused:
+                    time.sleep(1)
+                    continue
+                if self.runner is None or self.runner.done:
+                    if self.runner is not None and self.runner.done:
+                        self._finalize(self.runner)
+                    self._new_episode()
+                    continue
+                with self.lock:
+                    if len(self.queue) > MAX_CATCHUP:      # 暂停太久：放弃当前局
+                        self._abandon("暂停后积压太多，放弃本局")
+                        continue
+                    j = self.queue[0] if self.queue else None
+                    df = self.m15
+                if j is None:
+                    time.sleep(0.5)
+                    continue
+                self._set_busy(True, self._task_name())
+                self.runner.feed(df, j)
+                with self.lock:
+                    if self.queue and self.queue[0] == j:
+                        self.queue.popleft()
+                self._set_busy(False)
+            except Exception as e:
+                self._set_busy(False)
+                self.error = f"AI 调用出错，20 秒后重试：{e}"
+                traceback.print_exc()
+                time.sleep(20)
+
+    def _task_name(self) -> str:
+        ph = self.runner.phase if self.runner else "planning"
+        return {"skipping": "跳过计数", "waiting": "等价格碰区间",
+                "engaged": "逐根决策", "planning": "开局判周期"}.get(ph, ph)
+
+    def _set_busy(self, busy: bool, task: str = ""):
+        with self.lock:
+            self.ai_busy = busy
+            self.ai_task = task if busy else ""
+
+    def _next_id(self) -> str:
+        nums = [int(p.stem.split("_")[-1]) for p in LIVE_EP_DIR.glob("live_*.json")
+                if p.stem.split("_")[-1].isdigit()]
+        return f"live_{(max(nums) + 1 if nums else 1):04d}"
+
+    def _new_episode(self):
+        with self.lock:
+            df = self.m15
+            last_idx = len(df) - 1
+            self.queue = collections.deque(j for j in self.queue if j > last_idx)
+            self.ai = AIDecider(card_provider=CARDS.make_provider(),
+                                around_time=int(df["time"].iloc[last_idx]))
+            self.ai.stream_factory = self._make_sink     # 每次调用模型开一段，页面逐字显示
+            self.ai.stream_end = self._flush_stream
+            self.runner = EpisodeRunner(self.ai, self._next_id())
+        self._set_busy(True, "开局判周期")
+        self.runner.begin(df, last_idx)
+        self._set_busy(False)
+
+    def _abandon(self, why: str):
+        r = self.runner
+        if r is not None and r.ep is not None and not r.done:
+            r._finish(why)
+            self._finalize(r)
+        self.runner = None
+        self.queue.clear()
+
+    # ---------------- 切换品种 / 周期 ----------------
+    def request_switch(self, symbol: str | None, interval: str | None) -> dict:
+        sym = (symbol or self.symbol).upper().strip()
+        iv = interval or self.interval
+        if iv not in C.TF_PAIR:
+            return {"ok": False, "error": f"不支持的周期：{iv}"}
+        try:
+            F.price(sym)                       # 核对币安有这个合约
+        except Exception:
+            return {"ok": False, "error": f"币安没有合约 {sym}"}
+        with self.lock:
+            self.switch_req = {"symbol": sym, "interval": iv}
+        return {"ok": True, "symbol": sym, "interval": iv}
+
+    def _apply_switch(self):
+        with self.lock:
+            req = self.switch_req
+            self.switch_req = None
+        if not req:
+            return
+        if req["symbol"] == self.symbol and req["interval"] == self.interval:
+            return
+        self._abandon(f"切换到 {req['symbol']} {req['interval']}")
+        self.symbol = req["symbol"]
+        self.interval = req["interval"]
+        self.high_interval = C.set_timeframe(req["interval"])
+        self.tf_sec = C.TF_SECONDS[req["interval"]]
+        self.stream_log = []
+        with self.stream_cond:
+            self.stream_seq += 1
+            self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "", "t": 0,
+                               "phase": "", "done": True}
+            self.stream_cond.notify_all()
+        self._bootstrap()
+
+    # ---------------- 一局结束 ----------------
+    def _finalize(self, r: EpisodeRunner):
+        ep = r.ep
+        if ep is None:
+            return
+        with self.lock:
+            df = self.m15
+        d = dataclasses.asdict(ep)
+        d["symbol"] = self.symbol
+        d["meta"] = {"model": "deepseek", "calls": self.ai.usage["calls"] if self.ai else 0,
+                     "prompt_tokens": self.ai.usage["prompt"] if self.ai else 0,
+                     "source": "binance_live", "symbol": self.symbol}
+        try:
+            d["meta"]["chart"] = _chart_data(df, ep)
+        except Exception:
+            pass
+        path = LIVE_EP_DIR / f"{ep.episode_id}.json"
+        path.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+        if ep.result_R is not None:
+            try:
+                new_cards = CARDS.extract_cards_from_episode(d, df)
+                for c in new_cards:
+                    c["symbol"] = self.symbol
+                    f = LIVE_CARDS_DIR / f"{c['cycle'] if c['cycle'] in C.CYCLES else '震荡区间'}.jsonl"
+                    with f.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(c, ensure_ascii=False) + "\n")
+            except Exception:
+                traceback.print_exc()
+            self.pending_labels.append(ep.episode_id)
+        with self.lock:
+            self.history.append(self._summary(d))
+            self.history = self.history[-30:]
+        self.runner = None
+
+    def _check_labels(self):
+        """实盘局要等局末那根 K 线走完才能算三重障碍标签。"""
+        with self.lock:
+            df = self.m15
+        keep = []
+        for eid in self.pending_labels:
+            p = LIVE_EP_DIR / f"{eid}.json"
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                if len(df) - 1 >= d["start_index"] + C.MAX_BARS:
+                    lab = LAB.compute_labels(d, df)
+                    if lab:
+                        d["labels"] = lab
+                        p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+                else:
+                    keep.append(eid)
+            except Exception:
+                pass
+        self.pending_labels = keep
+
+    def _load_history(self):
+        files = sorted(LIVE_EP_DIR.glob("live_*.json"))[-20:]
+        for p in files:
+            try:
+                self.history.append(self._summary(json.loads(p.read_text(encoding="utf-8"))))
+            except Exception:
+                pass
+
+    @staticmethod
+    def _summary(d: dict) -> dict:
+        return {"episode_id": d["episode_id"], "cycle": d.get("cycle"),
+                "outcome": d.get("outcome"), "R": d.get("result_R"),
+                "upper": d.get("upper"), "lower": d.get("lower"),
+                "steps": [_compact(s, d["episode_id"]) for s in d.get("steps", [])]}
+
+    # ---------------- 给页面的数据 ----------------
+    def toggle_pause(self) -> bool:
+        self.paused = not self.paused
+        return self.paused
+
+    def state(self) -> dict:
+        with self.lock:
+            r = self.runner
+            plan = r.plan if r else None
+            st = r.state if r else None
+            steps = [_compact(s, r.episode_id) for s in (r.ep.steps if r and r.ep else [])]
+            if r and not r.ep and r.skip_events:
+                steps = [_compact(s, r.episode_id) for s in r.skip_events]
+            last_dec = next((s for s in reversed(steps) if s["kind"] == "decision"), None)
+            if last_dec is None:
+                for h in reversed(self.history):
+                    last_dec = next((s for s in reversed(h["steps"]) if s["kind"] == "decision"), None)
+                    if last_dec:
+                        break
+            now = time.time()
+            countdown = int(self.forming["time"] + self.tf_sec - now) if self.forming else None
+            ub, lb = (r.upper_band, r.lower_band) if r else (None, None)
+            if plan is not None and ub is None and r.skip_left == 0 and self.m15 is not None:
+                half = C.ATR_MULT * float(self.m15["atr"].iloc[-1])   # 区间还没激活：用最新 ATR 预览
+                ub = (plan.upper - half, plan.upper + half)
+                lb = (plan.lower - half, plan.lower + half)
+            return {
+                "symbol": self.symbol, "interval": self.interval, "high_interval": self.high_interval,
+                "presets": C.PRESET_SYMBOLS, "intervals": list(C.TF_PAIR.keys()),
+                "price": self.price, "atr_mult": C.ATR_MULT,
+                "countdown": max(0, countdown) if countdown is not None else None,
+                "tf_sec": self.tf_sec,
+                "error": self.error,
+                "ai": {"paused": self.paused, "busy": self.ai_busy, "task": self.ai_task,
+                       "phase": r.phase if r else "planning",
+                       "skip_left": r.skip_left if r else 0,
+                       "queue": len(self.queue)},
+                "episode": {"id": r.episode_id if r else None,
+                            "start_t": r.ep.real_time_start if r and r.ep else None},
+                "plan": None if plan is None else {
+                    "cycle": plan.cycle, "upper": plan.upper, "lower": plan.lower,
+                    "reason": plan.reason, "skip": plan.skip,
+                    "upper_band": list(ub) if ub else None,
+                    "lower_band": list(lb) if lb else None},
+                "position": _pos(st.position, self.price, st.risk) if st and st.position else None,
+                "pending": dataclasses.asdict(st.pending) if st and st.pending else None,
+                "last_decision": last_dec,
+                "timeline": steps,
+                "history": self.history[-8:],
+            }
+
+    def bars(self) -> dict:
+        with self.lock:
+            m = self.m15.tail(400)
+            h = self.h1.tail(200)
+            pack = lambda df: [{"time": int(t), "open": o, "high": hi, "low": lo, "close": c,
+                                "ema20": None if pd.isna(e) else round(float(e), 3)}
+                               for t, o, hi, lo, c, e in zip(df["time"], df["open"], df["high"],
+                                                             df["low"], df["close"], df["ema20"])]
+            return {"m15": pack(m), "h1": pack(h),
+                    "forming": self.forming, "forming_h1": self.forming_h1}
+
+    def trace(self) -> dict:
+        with self.lock:
+            t = self.ai.last_trace if self.ai else None
+        return t or {}
+
+
+def _pos(p, price, risk) -> dict:
+    d = dataclasses.asdict(p)
+    if price is not None and risk:
+        d["float_R"] = round(((price - p.entry) if p.side == "buy" else (p.entry - price)) / risk, 3)
+    d["risk"] = risk
+    return d
+
+
+def _compact(s: dict, eid: str) -> dict:
+    """把一步压成页面用的小结构（不带 trace 全文）。"""
+    if "event" in s:
+        return {"kind": "event", "event": s["event"], "t": s.get("t"), "ep": eid,
+                "upper": s.get("upper"), "lower": s.get("lower"), "cycle": s.get("cycle"),
+                "n": s.get("n"), "reason": s.get("reason", "")}
+    d = s.get("decision", {})
+    ex = s.get("extra", {}) or {}
+    return {"kind": "decision", "action": d.get("action"), "side": d.get("side"),
+            "entry": d.get("entry"), "sl": d.get("sl"), "tp1": d.get("tp1"), "tp2": d.get("tp2"),
+            "cycle": d.get("cycle"), "reason": d.get("reason", ""), "t": s.get("t"), "ep": eid,
+            "filled_at": ex.get("filled_at"), "exit": ex.get("exit"), "outcome": ex.get("outcome")}

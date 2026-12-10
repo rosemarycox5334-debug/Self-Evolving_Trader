@@ -215,137 +215,220 @@ def pick_start(df: pd.DataFrame, rng: random.Random, train_only=True) -> int:
     raise RuntimeError("找不到合适的开局点（检查 SAMPLE_START/END 是否在数据范围内）")
 
 
-def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
-                rng: random.Random, train_only=True, start_index: int | None = None) -> Episode:
-    i0 = start_index if start_index is not None else pick_start(df, rng, train_only)
-    warmup = df.iloc[i0 - C.WARMUP_BARS:i0].reset_index(drop=True)
-    plan = decider.plan(warmup)
+class EpisodeRunner:
+    """逐根推进的一局。回测和实盘共用这一套逻辑，保证规则完全一样。
 
-    # 跳过循环：AI 判这段没机会(铁丝网)就快进 skip 根再重判，最多 MAX_SKIP 次
-    skip_events = []
-    skip_count = 0
-    max_i0 = len(df) - C.MAX_BARS - 2
-    while plan.skip > 0 and skip_count < C.MAX_SKIP:
-        new_i0 = i0 + plan.skip
-        if new_i0 > max_i0:            # 数据不够跳了
-            break
-        skip_events.append({"event": "skip", "from_bar": int(i0), "n": int(plan.skip),
-                            "to_bar": int(new_i0), "reason": plan.reason})
-        i0 = new_i0
-        skip_count += 1
-        warmup = df.iloc[i0 - C.WARMUP_BARS:i0].reset_index(drop=True)
-        plan = decider.plan(warmup)
+    用法：
+        r = EpisodeRunner(decider, episode_id)
+        r.begin(df, last_idx)          # last_idx = 当前最新已收盘那根的下标
+        每收盘一根新 K 线 j：r.feed(df, j)   # 返回 True 表示这局结束
+    df 必须含到 j 为止的全部已收盘 K 线（含 atr/ema20 列），下标单调递增不变。
+    """
 
-    atr = float(df["atr"].iloc[i0])
-    half = C.ATR_MULT * atr
-    upper_band = (plan.upper - half, plan.upper + half)
-    lower_band = (plan.lower - half, plan.lower + half)
+    def __init__(self, decider: Decider, episode_id: str):
+        self.decider = decider
+        self.episode_id = episode_id
+        self.ep: Episode | None = None
+        self.done = False
+        self.plan: ZonePlan | None = None
+        self.skip_events: list = []
+        self.skip_count = 0
+        self.skip_left = 0
+        self.active = False          # 区间已激活(不在跳过中)
+        self.i0: int | None = None   # 激活后的开局根下标
+        self.step = 0                # 激活后已处理的根数(对应回测的 MAX_BARS 计数)
+        self.state = EpisodeState()
+        self.rezone_count = 0
+        self.engaged = False
+        self.atr: float | None = None
+        self.upper_band = None
+        self.lower_band = None
 
-    ep = Episode(
-        episode_id=episode_id, start_index=i0,
-        real_time_start=int(df["time"].iloc[i0]),
-        cycle=plan.cycle, upper=plan.upper, lower=plan.lower,
-        atr=atr, zone_plan_reason=plan.reason,
-    )
-    state = EpisodeState()
-    rezone_count = 0
-    engaged = False  # 是否已碰到区间、开始逐根分析
-    for ev in skip_events:
-        ep.steps.append(ev)
-    # 跳满还在说跳 -> 这局作废（一直没机会）
-    if plan.skip > 0 and skip_count >= C.MAX_SKIP:
-        ep.outcome = "多次跳过无机会"
-        ep.steps.append({"event": "init_zone", "upper": plan.upper, "lower": plan.lower,
-                         "cycle": plan.cycle, "reason": plan.reason})
-        return ep
-    ep.steps.append({"event": "init_zone", "upper": plan.upper, "lower": plan.lower,
-                     "cycle": plan.cycle, "reason": plan.reason})
+    # ---------- 阶段 ----------
+    @property
+    def phase(self) -> str:
+        if self.done:
+            return "done"
+        if self.plan is None:
+            return "planning"
+        if self.skip_left > 0:
+            return "skipping"
+        if not self.engaged:
+            return "waiting"
+        return "engaged"
 
-    for step in range(C.MAX_BARS):
-        j = i0 + step
+    def begin(self, df: pd.DataFrame, last_idx: int):
+        warmup = df.iloc[last_idx + 1 - C.WARMUP_BARS:last_idx + 1].reset_index(drop=True)
+        self.plan = self.decider.plan(warmup)
+        self._after_plan(df, last_idx)
+
+    def _after_plan(self, df: pd.DataFrame, last_idx: int):
+        nxt = last_idx + 1
+        if self.plan.skip > 0 and self.skip_count < C.MAX_SKIP:
+            self.skip_count += 1
+            self.skip_left = int(self.plan.skip)
+            t = int(df["time"].iloc[last_idx]) + C.BASE_TF_SEC
+            self.skip_events.append({"event": "skip", "from_bar": int(nxt), "n": int(self.plan.skip),
+                                     "to_bar": int(nxt + self.plan.skip), "reason": self.plan.reason,
+                                     "t": t})
+            return
+        if self.plan.skip > 0:      # 跳满 MAX_SKIP 次还在说跳 -> 作废
+            row = df.iloc[min(nxt, len(df) - 1)]
+            self._make_ep(nxt, int(row["time"]), float(row["atr"]))
+            self.ep.outcome = "多次跳过无机会"
+            self.ep.steps.append(self._zone_event(int(row["time"])))
+            self.done = True
+            return
+        self.active = True          # 区间在下一根到来时激活
+
+    def _make_ep(self, i0: int, t0: int, atr: float):
+        self.i0 = i0
+        self.atr = atr
+        half = C.ATR_MULT * atr
+        self.upper_band = (self.plan.upper - half, self.plan.upper + half)
+        self.lower_band = (self.plan.lower - half, self.plan.lower + half)
+        self.ep = Episode(
+            episode_id=self.episode_id, start_index=i0, real_time_start=t0,
+            cycle=self.plan.cycle, upper=self.plan.upper, lower=self.plan.lower,
+            atr=atr, zone_plan_reason=self.plan.reason,
+        )
+        self.ep.steps.extend(self.skip_events)
+
+    def _zone_event(self, t: int) -> dict:
+        return {"event": "init_zone", "upper": self.plan.upper, "lower": self.plan.lower,
+                "cycle": self.plan.cycle, "reason": self.plan.reason, "t": t}
+
+    def _finish(self, outcome: str, R: float | None = None):
+        self.ep.outcome = outcome
+        self.ep.result_R = R
+        self.done = True
+
+    def _do_rezone(self, df, j, bar_time):
+        self.plan, self.upper_band, self.lower_band, self.atr = _rezone(df, self.decider, j, self.atr)
+        self.rezone_count += 1
+        self.ep.steps.append({"event": "rezone", "bar_index": int(j),
+                              "upper": self.plan.upper, "lower": self.plan.lower,
+                              "cycle": self.plan.cycle, "reason": self.plan.reason,
+                              "count": self.rezone_count, "t": bar_time})
+
+    # ---------- 喂一根已收盘 K 线 ----------
+    def feed(self, df: pd.DataFrame, j: int) -> bool:
+        if self.done:
+            return True
+        # 跳过中：只数根数，数满就重新判
+        if self.skip_left > 0:
+            self.skip_left -= 1
+            if self.skip_left == 0:
+                warmup = df.iloc[j + 1 - C.WARMUP_BARS:j + 1].reset_index(drop=True)
+                self.plan = self.decider.plan(warmup)
+                self._after_plan(df, j)
+            return self.done
+        if not self.active:
+            return self.done
         bar = df.iloc[j]
         bar_time = int(bar["time"])
+        if self.ep is None:         # 激活后的第一根：建局，画区间
+            self._make_ep(j, bar_time, float(bar["atr"]))
+            self.ep.steps.append(self._zone_event(bar_time))
+        self._process(df, j, bar, bar_time)
+        if not self.done:
+            self.step += 1
+            if self.step >= C.MAX_BARS:
+                if self.state.position is not None:
+                    exit_px = float(bar["close"])
+                    self._finish("超时平仓", _final_R(self.state.position, exit_px,
+                                                     self.state.risk, "超时平仓"))
+                else:
+                    self._finish("未成交超时")
+        return self.done
 
-        if not engaged:
-            if _touches_zone(bar, upper_band, lower_band):
-                engaged = True
+    def _process(self, df, j, bar, bar_time):
+        st = self.state
+        plan = self.plan
+        if not self.engaged:
+            if _touches_zone(bar, self.upper_band, self.lower_band):
+                self.engaged = True
             else:
-                # 还没碰到区间、价格已走远且无单无仓 -> 换区间（而不是作废）
+                # 还没碰到区间、价格已走远且无单无仓 -> 换区间
                 mid = (plan.upper + plan.lower) / 2
                 half_span = abs(plan.upper - plan.lower) / 2
-                if abs(bar["close"] - mid) > (half_span + C.REZONE_LEAVE_ATR * atr) \
-                        and state.pending is None and state.position is None:
-                    if rezone_count >= C.MAX_REZONE:
-                        ep.outcome = "多次换区间未触发"
-                        return ep
-                    plan, upper_band, lower_band, atr = _rezone(df, decider, j, atr)
-                    rezone_count += 1
-                    ep.steps.append({"event": "rezone", "bar_index": int(j),
-                                     "upper": plan.upper, "lower": plan.lower,
-                                     "cycle": plan.cycle, "reason": plan.reason,
-                                     "count": rezone_count})
-                continue
+                if abs(bar["close"] - mid) > (half_span + C.REZONE_LEAVE_ATR * self.atr) \
+                        and st.pending is None and st.position is None:
+                    if self.rezone_count >= C.MAX_REZONE:
+                        self._finish("多次换区间未触发")
+                        return
+                    self._do_rezone(df, j, bar_time)
+                return
 
         # 已碰过区间：若无单无仓且价格又走远，也让 AI 换区间
-        if engaged and state.pending is None and state.position is None:
+        if self.engaged and st.pending is None and st.position is None:
             mid = (plan.upper + plan.lower) / 2
             half_span = abs(plan.upper - plan.lower) / 2
-            if abs(bar["close"] - mid) > (half_span + C.REZONE_LEAVE_ATR * atr):
-                if rezone_count >= C.MAX_REZONE:
-                    ep.outcome = "多次换区间未成交"
-                    return ep
-                plan, upper_band, lower_band, atr = _rezone(df, decider, j, atr)
-                rezone_count += 1
-                engaged = False  # 换了新区间，重新等它被碰到
-                ep.steps.append({"event": "rezone", "bar_index": int(j),
-                                 "upper": plan.upper, "lower": plan.lower,
-                                 "cycle": plan.cycle, "reason": plan.reason,
-                                 "count": rezone_count})
-                continue
+            if abs(bar["close"] - mid) > (half_span + C.REZONE_LEAVE_ATR * self.atr):
+                if self.rezone_count >= C.MAX_REZONE:
+                    self._finish("多次换区间未成交")
+                    return
+                self._do_rezone(df, j, bar_time)
+                self.engaged = False  # 换了新区间，重新等它被碰到
+                return
 
         # 先判已有持仓是否出场（持仓本根之前已存在，本根极值可判）
-        if state.position is not None:
-            done, exit_px, outcome = _exit_hit(state.position, bar, bar_time)
+        if st.position is not None:
+            done, exit_px, outcome = _exit_hit(st.position, bar, bar_time)
             if done:
-                ep.result_R = _final_R(state.position, exit_px, state.risk, outcome)
-                ep.outcome = outcome
-                ep.steps.append(_snap(j, bar, state, BarDecision("auto_exit"),
-                                      extra={"exit": exit_px, "outcome": outcome,
-                                             "half_closed": state.position.half_closed}))
-                return ep
+                R = _final_R(st.position, exit_px, st.risk, outcome)
+                self.ep.steps.append(_snap(j, bar, st, BarDecision("auto_exit"),
+                                           extra={"exit": exit_px, "outcome": outcome,
+                                                  "half_closed": st.position.half_closed}))
+                self._finish(outcome, R)
+                return
 
-        # 再判挂单是否成交。成交发生在本根内，不用本根极值判出场，
-        # 从下一根起才检查出场（避免偷看成交后同根走势）。
-        if state.position is None and state.pending is not None and _fill_pending(state.pending, bar):
-            o = state.pending
-            state.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2)
-            state.risk = abs(o.entry - o.sl)
-            state.pending = None
-            ep.steps.append(_snap(j, bar, state, BarDecision("filled"),
-                                  extra={"filled_at": o.entry}))
-            continue
+        # 再判挂单是否成交。成交当根不判出场（避免偷看同根走势）。
+        if st.position is None and st.pending is not None and _fill_pending(st.pending, bar):
+            o = st.pending
+            st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2)
+            st.risk = abs(o.entry - o.sl)
+            st.pending = None
+            self.ep.steps.append(_snap(j, bar, st, BarDecision("filled"),
+                                       extra={"filled_at": o.entry}))
+            return
 
         # 逐根决策（基于到当前根为止的上下文）
         ctx = df.iloc[max(0, j - C.CONTEXT_BARS + 1):j + 1].reset_index(drop=True)
-        dec = decider.decide(ctx, state)
-        _apply_decision(dec, state)
-        trace = getattr(decider, "last_trace", None)
-        ep.steps.append(_snap(j, bar, state, dec,
-                              extra={"zone": {"upper": plan.upper, "lower": plan.lower,
-                                              "upper_band": list(upper_band),
-                                              "lower_band": list(lower_band)},
-                                     "trace": trace}))
-        continue
+        dec = self.decider.decide(ctx, st)
+        _apply_decision(dec, st)
+        trace = getattr(self.decider, "last_trace", None)
+        self.ep.steps.append(_snap(j, bar, st, dec,
+                                   extra={"zone": {"upper": self.plan.upper, "lower": self.plan.lower,
+                                                   "upper_band": list(self.upper_band),
+                                                   "lower_band": list(self.lower_band)},
+                                          "trace": trace}))
 
-    # 走满 MAX_BARS 还没出场
-    if state.position is not None:
-        last = df.iloc[i0 + C.MAX_BARS - 1]
-        exit_px = float(last["close"])
-        ep.result_R = _final_R(state.position, exit_px, state.risk, "超时平仓")
-        ep.outcome = "超时平仓"
-    else:
-        ep.outcome = "未成交超时"
-    return ep
+    def finish_data_end(self):
+        """数据用完还没结束（回测尾部边界）。"""
+        if self.done:
+            return
+        if self.ep is None:
+            return
+        self._finish("未成交超时")
+
+
+def run_episode(df: pd.DataFrame, decider: Decider, episode_id: str,
+                rng: random.Random, train_only=True, start_index: int | None = None) -> Episode:
+    """回测一局：用 EpisodeRunner 逐根喂历史 K 线（与实盘同一套逻辑）。"""
+    i0 = start_index if start_index is not None else pick_start(df, rng, train_only)
+    r = EpisodeRunner(decider, episode_id)
+    r.begin(df, i0 - 1)
+    j = i0
+    while not r.done and j < len(df):
+        r.feed(df, j)
+        j += 1
+    r.finish_data_end()
+    if r.ep is None:                 # 极端边界：一直在跳过直到数据尽头
+        row = df.iloc[min(i0, len(df) - 1)]
+        r._make_ep(i0, int(row["time"]), float(row["atr"]))
+        r._finish("多次跳过无机会")
+    return r.ep
 
 
 def _rezone(df, decider, j, prev_atr):
@@ -412,6 +495,7 @@ def _snap(j, bar, state, dec: BarDecision, extra=None):
     e.setdefault("cards_used", [])
     return {
         "bar_index": int(j),
+        "t": int(bar["time"]),
         "bar": [float(bar["open"]), float(bar["high"]), float(bar["low"]), float(bar["close"])],
         "pending": asdict(state.pending) if state.pending else None,
         "position": asdict(state.position) if state.position else None,

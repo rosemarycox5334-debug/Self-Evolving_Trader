@@ -69,7 +69,7 @@ def extract_cards_from_episode(ep_dict: dict, df: pd.DataFrame) -> list[dict]:
         raw_cycle = dec.get("cycle") or ""
         step_cycle = raw_cycle if raw_cycle in C.CYCLES else cycle
         # 存当时 AI 看到的 H1 大周期（只含已收盘的，无未来函数）
-        m15_close = int(df.iloc[j]["time"]) + 900
+        m15_close = int(df.iloc[j]["time"]) + C.BASE_TF_SEC
         h1 = D.h1_closed_before(m15_close, C.H1_CONTEXT_BARS)
         h1_bars = _bars_text(h1) if len(h1) else ""
         cards.append({

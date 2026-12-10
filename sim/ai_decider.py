@@ -1,4 +1,4 @@
-"""真 AI 决策器：用 DeepSeek 做 plan 和逐根 decide。
+﻿"""真 AI 决策器：用 DeepSeek 做 plan 和逐根 decide。
 
 卡片来源通过 card_provider 注入（可为 None）：
   card_provider(cycle, around_time) -> str  返回拼好的经验卡文本。
@@ -20,6 +20,23 @@ class AIDecider:
         self.usage = {"prompt": 0, "completion": 0, "calls": 0}
         self.last_cycle = "震荡区间"   # 上一根模型报告的周期，用于选 seed/卡
         self.last_trace = None          # 最近一次调用的回放数据(prompt/卡/原始输出)
+        self.stream_sink = None         # 兼容旧接口：callable(piece,kind)
+        self.stream_factory = None      # 实盘：callable(phase)->sink，每次调用模型开新的一段
+        self.stream_end = None          # 实盘：callable()，一段结束
+
+    def _chat(self, system, user, max_tokens, phase="decide"):
+        if self.stream_factory is not None:
+            sink = self.stream_factory(phase)
+            try:
+                return llm.chat_stream(system, user, max_tokens=max_tokens,
+                                       temperature=self.temp, on_piece=sink)
+            finally:
+                if self.stream_end:
+                    self.stream_end()
+        if self.stream_sink is not None:
+            return llm.chat_stream(system, user, max_tokens=max_tokens,
+                                   temperature=self.temp, on_piece=self.stream_sink)
+        return llm.chat(system, user, max_tokens=max_tokens, temperature=self.temp)
 
     def _acc(self, usage):
         self.usage["prompt"] += usage.get("prompt_tokens", 0)
@@ -31,8 +48,7 @@ class AIDecider:
         d = None
         raw = ""
         for attempt in range(2):  # 偶发空输出 -> 重试一次
-            txt, usage = llm.chat(system, user, max_tokens=self.mtp,
-                                  temperature=self.temp)
+            txt, usage = self._chat(system, user, self.mtp, "plan")
             self._acc(usage)
             raw = txt
             try:
@@ -79,8 +95,7 @@ class AIDecider:
         d = None
         raw = ""
         for attempt in range(2):  # 偶发空输出 -> 重试一次
-            txt, usage = llm.chat(system, user, max_tokens=self.mtd,
-                                  temperature=self.temp)
+            txt, usage = self._chat(system, user, self.mtd, "decide")
             self._acc(usage)
             raw = txt
             try:

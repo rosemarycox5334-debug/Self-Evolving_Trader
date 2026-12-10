@@ -58,6 +58,56 @@ def chat(system: str, user: str, max_tokens: int = 2048,
     raise RuntimeError(f"调用失败（重试{retries}次）: {last}")
 
 
+# 实盘流式钩子：设为 callable(piece:str, kind:str) 时，chat() 边收边推。
+# kind: "reasoning"(思考) / "content"(正文)。回测时为 None（走非流式）。
+STREAM_SINK = None
+
+
+def chat_stream(system: str, user: str, max_tokens: int = 2048,
+                temperature: float = 0.3, reasoning_effort: str = "low",
+                on_piece=None) -> tuple[str, dict]:
+    """流式对话：边收边把片段喂给 on_piece(piece, kind)。返回 (正文, usage)。
+    正文只取 content（思考只用于展示）。失败抛异常由上层兜底。"""
+    import json as _json
+    sink = on_piece or STREAM_SINK
+    payload = {
+        "model": MODEL,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "max_tokens": max_tokens, "temperature": temperature,
+        "reasoning_effort": reasoning_effort, "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    headers = {"content-type": "application/json", "authorization": f"Bearer {_key()}"}
+    content, usage = [], {}
+    with httpx.stream("POST", f"{BASE}/chat/completions", headers=headers,
+                      json=payload, timeout=180) as r:
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.read()[:200]!r}")
+        for line in r.iter_lines():
+            if not line or not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = _json.loads(data)
+            except _json.JSONDecodeError:
+                continue
+            if chunk.get("usage"):
+                usage = chunk["usage"]
+            for ch in chunk.get("choices", []):
+                delta = ch.get("delta", {})
+                rc = delta.get("reasoning_content")
+                if rc and sink:
+                    sink(rc, "reasoning")
+                c = delta.get("content")
+                if c:
+                    content.append(c)
+                    if sink:
+                        sink(c, "content")
+    return "".join(content), usage
+
+
 def extract_json(text: str) -> dict:
     """从可能混有思考的正文里截第一个 { 到最后一个 }，解析为 dict。
     容忍末尾被 max_tokens 截断：尝试补齐引号/括号再解析。"""

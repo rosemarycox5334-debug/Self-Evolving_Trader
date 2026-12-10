@@ -18,6 +18,34 @@ EPISODES_CSV = ROOT / "episodes.csv"
 # 市场周期（五类）
 CYCLES = ["极速上涨", "极速下跌", "上涨通道", "下跌通道", "震荡区间"]
 
+# ---- 周期配置 ----
+# 当前周期(主图,逐根决策) 与 大周期(定方向) 的秒数。
+# 回测默认 M15 + H1，保持历史行为不变；实盘按所选周期覆盖。
+BASE_TF_SEC = 900       # 当前周期每根秒数（M15=900）
+HIGH_TF_SEC = 3600      # 大周期每根秒数（H1=3600）
+BASE_TF_LABEL = "M15"   # 显示用；品种不告诉 AI，但周期可以
+HIGH_TF_LABEL = "H1"
+
+# 当前周期 -> 自动配的大周期（币安 interval 名）
+TF_PAIR = {
+    "5m": "30m", "15m": "1h", "30m": "2h", "1h": "4h", "4h": "1d",
+}
+TF_SECONDS = {"5m": 300, "15m": 900, "30m": 1800, "1h": 3600,
+              "2h": 7200, "4h": 14400, "1d": 86400}
+
+def set_timeframe(base_interval: str):
+    """实盘切周期时调用：设置 BASE/HIGH 的秒数与标签。"""
+    global BASE_TF_SEC, HIGH_TF_SEC, BASE_TF_LABEL, HIGH_TF_LABEL
+    high_interval = TF_PAIR.get(base_interval, "1h")
+    BASE_TF_SEC = TF_SECONDS[base_interval]
+    HIGH_TF_SEC = TF_SECONDS[high_interval]
+    BASE_TF_LABEL = base_interval
+    HIGH_TF_LABEL = high_interval
+    return high_interval
+
+# 预设品种（也可手动输入，程序会去币安核对）
+PRESET_SYMBOLS = ["XAUUSDT", "XAGUSDT", "BTCUSDT", "ETHUSDT", "SOLUSDT"]
+
 # 训练期 / 测试期切分（按 K 线收盘时间，秒级 Unix）
 # 用户设定：训练和测试都用 2026，不分期，全部算训练期（能写卡）
 import datetime as _dt
@@ -34,7 +62,7 @@ SAMPLE_END = _ts(2027, 1, 1)
 WARMUP_BARS = 200               # AI 开局先看多少根（给出上下价和周期）
 MAX_BARS = 80                   # 碰到区间后，一局最多走多少根
 ATR_PERIOD = 14
-ATR_MULT = 1.0                  # 区间宽度 = 上/下价 ± ATR_MULT * ATR
+ATR_MULT = 0.5                  # 区间宽度 = 上/下价 ± ATR_MULT * ATR（用户定：0.5 个 ATR）
 ZONE_LEAVE_ATR = 1.0            # 价格离区间超过这么多 ATR 且无单无仓 -> 结束
 CONTEXT_BARS = 100              # 每次决策给 AI 看的 M15 K 线根数（也是经验卡里存的根数）
 H1_CONTEXT_BARS = 80            # 每次决策给 AI 看多少根"已收盘"的 H1（大周期，防未来函数）

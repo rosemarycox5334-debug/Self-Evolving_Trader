@@ -1,0 +1,568 @@
+/* Self-Evolving Trader · 实战看盘前端
+   轮询 /api/state（1s）和 /api/bars（2.5s），画 M15/H1、区间带、价位线、事件竖线。 */
+(() => {
+  "use strict";
+  const $ = id => document.getElementById(id);
+  const LW = window.LightweightCharts;
+  const CSS = getComputedStyle(document.documentElement);
+  const col = n => CSS.getPropertyValue(n).trim();
+  const C = {
+    up: col("--up"), down: col("--down"), ema: col("--ema"), res: col("--res"), sup: col("--sup"),
+    entry: col("--entry"), sl: col("--sl"), tp: col("--tp"),
+    order: col("--ev-order"), fill: col("--ev-fill"), exit: col("--ev-exit"), accent: col("--accent"),
+  };
+  const CYCLE_COLOR = { "极速上涨": "#34f5c8", "极速下跌": "#ff5c7a", "上涨通道": "#4ade80",
+                        "下跌通道": "#f87171", "震荡区间": "#a78bfa" };
+  const ACT = { hold: "不动", place_stop: "挂突破单", place_limit: "挂限价单", cancel: "撤单",
+                modify: "改止损止盈", close: "平仓", filled: "成交", auto_exit: "出场" };
+  const EVT = { init_zone: "给出区间", rezone: "换区间", skip: "跳过" };
+
+  const pad = n => String(n).padStart(2, "0");
+  const hm = t => { const d = new Date(t * 1000); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+  const mdhm = t => { const d = new Date(t * 1000); return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm(t)}`; };
+  const fx = (v, d = 2) => (v === null || v === undefined || v === 0 || isNaN(v)) ? "—" : Number(v).toFixed(d);
+  const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+
+  /* ---------------- 图表 ---------------- */
+  function makeChart(el, opts = {}) {
+    return LW.createChart(el, Object.assign({
+      autoSize: true,
+      layout: { background: { type: "solid", color: "transparent" }, textColor: "#7a8a9e",
+                fontFamily: "JetBrains Mono, Consolas, monospace", fontSize: 11, attributionLogo: false },
+      grid: { vertLines: { color: "rgba(120,190,235,0.05)" }, horzLines: { color: "rgba(120,190,235,0.06)" } },
+      rightPriceScale: { borderColor: "rgba(120,190,235,0.14)", scaleMargins: { top: 0.08, bottom: 0.08 } },
+      timeScale: { borderColor: "rgba(120,190,235,0.14)", rightOffset: 14, barSpacing: 8,
+                   timeVisible: true, secondsVisible: false,
+                   tickMarkFormatter: t => hm(t) },
+      crosshair: { mode: LW.CrosshairMode.Normal,
+                   vertLine: { color: "rgba(94,234,212,0.35)", labelBackgroundColor: "#0d9488" },
+                   horzLine: { color: "rgba(94,234,212,0.35)", labelBackgroundColor: "#0d9488" } },
+      localization: { timeFormatter: t => mdhm(t), priceFormatter: p => p.toFixed(2) },
+    }, opts));
+  }
+  const candleOpts = { upColor: C.up, downColor: C.down, borderUpColor: C.up, borderDownColor: C.down,
+                       wickUpColor: C.up, wickDownColor: C.down, priceLineColor: C.accent };
+
+  const m15 = makeChart($("m15Chart"));
+  const m15c = m15.addCandlestickSeries(candleOpts);
+  const m15e = m15.addLineSeries({ color: C.ema, lineWidth: 2, priceLineVisible: false,
+                                   lastValueVisible: false, crosshairMarkerVisible: false });
+  const h1 = makeChart($("h1Chart"), { timeScale: { borderColor: "rgba(120,190,235,0.14)", rightOffset: 8,
+                       barSpacing: 6, timeVisible: true, tickMarkFormatter: t => hm(t) } });
+  const h1c = h1.addCandlestickSeries(candleOpts);
+  const h1e = h1.addLineSeries({ color: C.ema, lineWidth: 2, priceLineVisible: false,
+                                 lastValueVisible: false, crosshairMarkerVisible: false });
+
+  let barTimes = new Set();
+  let lastM15Len = 0, lastM15T = 0, firstLoad = true;
+
+  async function loadBars() {
+    let d;
+    try { d = await (await fetch("/api/bars", { cache: "no-store" })).json(); } catch { return; }
+    if (d.booting) return;
+    const m = d.m15.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close }));
+    const lastT = m.length ? m[m.length - 1].time : 0;
+    if (m.length !== lastM15Len || lastT !== lastM15T) {
+      m15c.setData(m);
+      m15e.setData(d.m15.filter(b => b.ema20 != null).map(b => ({ time: b.time, value: b.ema20 })));
+      lastM15Len = m.length; lastM15T = lastT;
+      barTimes = new Set(m.map(b => b.time));
+      h1c.setData(d.h1.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close })));
+      h1e.setData(d.h1.filter(b => b.ema20 != null).map(b => ({ time: b.time, value: b.ema20 })));
+      if (firstLoad) {
+        m15.timeScale().setVisibleLogicalRange({ from: m.length - 150, to: m.length + 14 });
+        h1.timeScale().setVisibleLogicalRange({ from: d.h1.length - 120, to: d.h1.length + 8 });
+        firstLoad = false;
+      }
+    }
+    if (d.forming) { m15c.update(d.forming); barTimes.add(d.forming.time); }
+    if (d.forming_h1) h1c.update(d.forming_h1);
+  }
+
+  /* ---------- 价位线（挂单/持仓）与事件标记 ---------- */
+  let priceLines = [], plSig = "";
+  function setPriceLines(s) {
+    const lines = [];
+    const p = s.position, o = s.pending;
+    if (p) {
+      lines.push([p.entry, C.entry, "入场"], [p.sl, C.sl, "止损"], [p.tp1, C.tp, "TP1"]);
+      if (p.tp2 && p.tp2 !== p.tp1) lines.push([p.tp2, C.tp, "TP2"]);
+    } else if (o) {
+      lines.push([o.entry, C.entry, o.kind === "stop" ? "突破挂单" : "限价挂单"], [o.sl, C.sl, "止损"], [o.tp1, C.tp, "TP1"]);
+      if (o.tp2 && o.tp2 !== o.tp1) lines.push([o.tp2, C.tp, "TP2"]);
+    }
+    const sig = JSON.stringify(lines);
+    if (sig === plSig) return;
+    plSig = sig;
+    priceLines.forEach(l => m15c.removePriceLine(l));
+    priceLines = lines.map(([price, color, title]) => m15c.createPriceLine({
+      price, color, title, lineWidth: 1, lineStyle: LW.LineStyle.Dashed, axisLabelVisible: true }));
+  }
+
+  let chartEvents = [], mkSig = "";
+  function setEvents(s) {
+    const steps = [...(s.history || []).slice(-3).flatMap(h => h.steps), ...(s.timeline || [])];
+    const ev = [];
+    for (const st of steps) {
+      if (st.kind !== "decision" || !st.t) continue;
+      if (st.action === "place_stop" || st.action === "place_limit")
+        ev.push({ t: st.t, type: "order", side: st.side, text: st.side === "buy" ? "挂多" : "挂空" });
+      else if (st.action === "filled") ev.push({ t: st.t, type: "fill", text: "成交" });
+      else if (st.action === "auto_exit") ev.push({ t: st.t, type: "exit", text: st.outcome || "出场" });
+    }
+    chartEvents = ev;
+    const markers = ev.filter(e => barTimes.has(e.t)).map(e => ({
+      time: e.t,
+      position: e.type === "order" ? (e.side === "buy" ? "belowBar" : "aboveBar") : "aboveBar",
+      color: e.type === "order" ? C.order : e.type === "fill" ? C.fill : C.exit,
+      shape: e.type === "order" ? (e.side === "buy" ? "arrowUp" : "arrowDown") : e.type === "fill" ? "circle" : "square",
+      text: e.text,
+    })).sort((a, b) => a.time - b.time);
+    const sig = JSON.stringify(markers);
+    if (sig !== mkSig) { mkSig = sig; m15c.setMarkers(markers); }
+  }
+
+  /* ---------- 覆盖层：区间带 + 事件竖线 ---------- */
+  const ov = $("m15Overlay"), octx = ov.getContext("2d");
+  let curPlan = null;
+  function drawOverlay() {
+    const box = ov.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+    if (ov.width !== Math.round(box.width * dpr) || ov.height !== Math.round(box.height * dpr)) {
+      ov.width = Math.round(box.width * dpr); ov.height = Math.round(box.height * dpr);
+    }
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    octx.clearRect(0, 0, box.width, box.height);
+    const paneW = box.width - m15.priceScale("right").width();
+    const paneH = box.height - m15.timeScale().height();
+    octx.save(); octx.beginPath(); octx.rect(0, 0, paneW, paneH); octx.clip();
+    octx.font = "600 10.5px JetBrains Mono, monospace";
+
+    if (curPlan) {
+      const band = (b, color, label, price) => {
+        if (!b) return;
+        const y1 = m15c.priceToCoordinate(b[1]), y2 = m15c.priceToCoordinate(b[0]);
+        if (y1 === null || y2 === null) return;
+        const g = octx.createLinearGradient(0, 0, paneW, 0);
+        g.addColorStop(0, color + "08"); g.addColorStop(.6, color + "1c"); g.addColorStop(1, color + "30");
+        octx.fillStyle = g; octx.fillRect(0, Math.min(y1, y2), paneW, Math.abs(y2 - y1));
+        const yc = m15c.priceToCoordinate(price);
+        if (yc !== null) {
+          octx.strokeStyle = color; octx.globalAlpha = .85; octx.setLineDash([6, 4]); octx.lineWidth = 1.2;
+          octx.beginPath(); octx.moveTo(0, yc); octx.lineTo(paneW, yc); octx.stroke(); octx.setLineDash([]);
+          octx.globalAlpha = 1;
+          const txt = `${label} ${price.toFixed(2)}`;
+          const tw = octx.measureText(txt).width;
+          octx.fillStyle = "rgba(5,9,16,0.85)";
+          octx.fillRect(6, yc - 17, tw + 12, 15);
+          octx.strokeStyle = color; octx.globalAlpha = .6; octx.lineWidth = 1;
+          octx.strokeRect(6.5, yc - 16.5, tw + 11, 14);
+          octx.globalAlpha = 1; octx.fillStyle = color;
+          octx.fillText(txt, 12, yc - 6);
+        }
+      };
+      band(curPlan.upper_band, C.res, "阻力", curPlan.upper);
+      band(curPlan.lower_band, C.sup, "支撑", curPlan.lower);
+    }
+
+    for (const e of chartEvents) {
+      const x = m15.timeScale().timeToCoordinate(e.t);
+      if (x === null) continue;
+      const color = e.type === "order" ? C.order : e.type === "fill" ? C.fill : C.exit;
+      octx.strokeStyle = color; octx.globalAlpha = .55; octx.setLineDash([3, 4]); octx.lineWidth = 1;
+      octx.beginPath(); octx.moveTo(x, 0); octx.lineTo(x, paneH); octx.stroke(); octx.setLineDash([]);
+      octx.globalAlpha = 1;
+    }
+    octx.restore();
+    requestAnimationFrame(drawOverlay);
+  }
+  requestAnimationFrame(drawOverlay);
+
+  /* ---------------- 状态 ---------------- */
+  let lastPrice = null, S = null;
+  async function loadState() {
+    let s;
+    try { s = await (await fetch("/api/state", { cache: "no-store" })).json(); }
+    catch { setAi({ err: "服务未连接" }); return; }
+    if (s.booting) { setAi({ err: s.error || "正在连接行情…" }); return; }
+    S = s;
+    renderTop(s);
+    curPlan = s.plan && s.ai.phase !== "skipping" ? s.plan : null;
+    setPriceLines(s);
+    setEvents(s);
+    renderDecision(s); renderPosition(s); renderTimeline(s); renderSummary(s);
+    if (s.error) toast(s.error);
+  }
+
+  function setAi({ main, sub, cls = "", err }) {
+    const pill = $("aiPill");
+    pill.className = "ai-pill " + (err ? "err" : cls);
+    $("aiMain").textContent = err ? "连接异常" : main;
+    $("aiSub").textContent = err ? err.slice(0, 24) : sub;
+  }
+
+  let selInit = false;
+  function initSelects(s) {
+    if (selInit || !s.presets) return;
+    selInit = true;
+    const sym = $("symSel"), tf = $("tfSel");
+    sym.innerHTML = s.presets.map(x => `<option value="${x}">${x}</option>`).join("");
+    if (!s.presets.includes(s.symbol)) sym.insertAdjacentHTML("afterbegin", `<option value="${s.symbol}">${s.symbol}</option>`);
+    sym.value = s.symbol;
+    tf.innerHTML = s.intervals.map(x => `<option value="${x}">${x}</option>`).join("");
+    tf.value = s.interval;
+    const doSwitch = async () => {
+      try {
+        const r = await (await fetch("/api/switch", { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ symbol: sym.value, interval: tf.value }) })).json();
+        if (!r.ok) { toast(r.error || "切换失败"); return; }
+        firstLoad = true; lastM15Len = 0; lastM15T = 0; tlSig = "";
+        pane.querySelectorAll(".seg").forEach(x => x.remove()); segs.clear();
+        toast(`切换到 ${r.symbol} ${r.interval}`);
+      } catch { toast("切换失败"); }
+    };
+    sym.onchange = doSwitch; tf.onchange = doSwitch;
+  }
+
+  function renderTop(s) {
+    initSelects(s);
+    if ($("symSel").value !== s.symbol) $("symSel").value = s.symbol;
+    if ($("tfSel").value !== s.interval) $("tfSel").value = s.interval;
+    $("hiTf").textContent = s.high_interval ? " · 大周期 " + s.high_interval : "";
+    const pe = $("price");
+    if (s.price != null) {
+      pe.textContent = Number(s.price).toFixed(2);
+      if (lastPrice !== null && s.price !== lastPrice) {
+        pe.classList.remove("up", "down"); void pe.offsetWidth;
+        pe.classList.add(s.price > lastPrice ? "up" : "down");
+      }
+      lastPrice = s.price;
+    }
+    const a = s.ai;
+    if (a.paused) setAi({ main: "AI 已暂停", sub: "点击继续", cls: "paused" });
+    else if (a.busy) setAi({ main: "AI 思考中", sub: a.task, cls: "busy" });
+    else {
+      const sub = { waiting: "等价格碰区间", skipping: `铁丝网 · 跳过剩 ${a.skip_left} 根`,
+                    engaged: "下一根收盘决策", planning: "准备开局" }[a.phase] || a.phase;
+      setAi({ main: a.phase === "skipping" ? "AI 观望" : "AI 待命", sub });
+    }
+    if (s.countdown != null) {
+      $("cdNum").textContent = `${pad(Math.floor(s.countdown / 60))}:${pad(s.countdown % 60)}`;
+      $("cdProg").style.strokeDashoffset = (119.4 * s.countdown / (s.tf_sec || 900)).toFixed(1);
+    }
+    $("baseTag").textContent = (s.interval || "").toUpperCase();
+    $("highTag").textContent = (s.high_interval || "").toUpperCase();
+    $("cdLabel").textContent = `${s.interval || ""} 收盘`;
+    const cd = s.countdown != null ? `${pad(Math.floor(s.countdown / 60))}:${pad(s.countdown % 60)} 后收盘` : "";
+    $("streamSub").textContent = a.paused ? "已暂停" : a.busy ? `分析中 · ${a.task}` : `等待下一根 · ${cd}`;
+  }
+
+  const PHASE = {
+    planning: ["◎", "开局判周期", "AI 正在看 H1 + M15，判断周期并给出支撑阻力"],
+    skipping: ["⏸", "跳过铁丝网", "行情没有清晰结构，AI 选择先观望"],
+    waiting: ["◇", "等待价格碰到区间", "价格进入支撑或阻力带后，开始逐根决策"],
+    engaged: ["◆", "逐根决策中", "每根 M15 收盘，AI 决定挂单、撤单或持有"],
+    done: ["✓", "本局结束", "马上开始下一局"],
+  };
+
+  function cycleChip(c) {
+    return c ? `<span class="cyc" style="background:${CYCLE_COLOR[c] || "#5eead4"}">${esc(c)}</span>` : "";
+  }
+  function actBadge(st) {
+    const a = st.action;
+    let cls = "b-hold";
+    if (a === "place_stop" || a === "place_limit") cls = st.side === "buy" ? "b-buy" : "b-sell";
+    else if (a === "filled") cls = "b-fill"; else if (a === "auto_exit") cls = "b-exit";
+    else if (a === "cancel" || a === "modify") cls = "b-order";
+    const side = (a === "place_stop" || a === "place_limit") ? (st.side === "buy" ? " · 多" : " · 空") : "";
+    return `<span class="badge ${cls}">${ACT[a] || a}${side}</span>`;
+  }
+  const rr = st => (st.entry && st.sl && st.tp1) ? (Math.abs(st.tp1 - st.entry) / Math.abs(st.entry - st.sl)).toFixed(2) : "—";
+
+  function renderDecision(s) {
+    const ph = PHASE[s.ai.phase] || PHASE.planning;
+    let h = `<div class="card"><div class="card-h"><span class="card-t">STAGE · 阶段</span>
+      <span class="muted small mono">${esc(s.episode.id || "")}</span></div>
+      <div class="phase"><div class="phase-ico">${ph[0]}</div><div>
+      <div class="phase-main">${ph[1]}${s.ai.phase === "skipping" ? ` · 剩 ${s.ai.skip_left} 根` : ""}</div>
+      <div class="phase-sub">${ph[2]}</div></div></div></div>`;
+    const p = s.plan;
+    if (p) {
+      h += `<div class="card"><div class="card-h"><span class="card-t">ZONE · 区间</span>${cycleChip(p.cycle)}</div>
+        <div class="kv"><div><span>阻力</span><b class="c-res">${fx(p.upper)}</b></div>
+        <div><span>支撑</span><b class="c-sup">${fx(p.lower)}</b></div>
+        <div><span>阻力带</span><b class="small">${p.upper_band ? fx(p.upper_band[0]) + " – " + fx(p.upper_band[1]) : "—"}</b></div>
+        <div><span>支撑带</span><b class="small">${p.lower_band ? fx(p.lower_band[0]) + " – " + fx(p.lower_band[1]) : "—"}</b></div></div>
+        ${p.reason ? `<div class="reason">${esc(p.reason)}</div>` : ""}</div>`;
+    }
+    const d = s.last_decision;
+    if (d) {
+      h += `<div class="card"><div class="card-h"><span class="card-t">DECISION · 最新决策</span>
+        <span class="muted small mono">${d.t ? mdhm(d.t + 900) : ""}</span></div>
+        <div>${actBadge(d)} ${cycleChip(d.cycle)}</div>`;
+      if (d.entry) h += `<div class="kv"><div><span>入场</span><b class="c-entry">${fx(d.entry)}</b></div>
+        <div><span>止损</span><b class="c-sl">${fx(d.sl)}</b></div>
+        <div><span>TP1</span><b class="c-tp">${fx(d.tp1)}</b></div>
+        <div><span>TP2</span><b class="c-tp">${fx(d.tp2)}</b></div>
+        <div><span>TP1 盈亏比</span><b>${rr(d)}</b></div></div>`;
+      if (d.reason) h += `<div class="reason">${esc(d.reason)}</div>`;
+      h += `</div>`;
+    }
+    $("decCards").innerHTML = h;
+  }
+
+  /* ---------------- AI 实时分析（SSE 流式 + 打字机） ---------------- */
+  const PHASE_NAME = { planning: "开局判周期", skipping: "重新判周期", waiting: "等待入场",
+                       engaged: "逐根决策", plan: "开局判周期", decide: "逐根决策" };
+  const segs = new Map();            // id -> 段
+  let streamAtBottom = true, liveSeg = null;
+  const pane = $("streamPane");
+  pane.addEventListener("scroll", () => { streamAtBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40; }, { passive: true });
+
+  // 从流到一半的 JSON 里取字段（不等它完整）
+  function partialStr(raw, key) {
+    const m = raw.match(new RegExp(`"${key}"\\s*:\\s*"`));
+    if (!m) return null;
+    let i = m.index + m[0].length, out = "";
+    while (i < raw.length) {
+      const ch = raw[i];
+      if (ch === "\\") {
+        const nx = raw[i + 1]; if (nx === undefined) break;
+        out += nx === "n" ? "\n" : nx === "t" ? "  " : nx; i += 2; continue;
+      }
+      if (ch === '"') break;
+      out += ch; i++;
+    }
+    return out;
+  }
+  const partialNum = (raw, key) => { const m = raw.match(new RegExp(`"${key}"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)\\s*[,}]`)); return m ? Number(m[1]) : null; };
+
+  function chipsHtml(raw) {
+    const out = [];
+    const cyc = partialStr(raw, "cycle");
+    const act = partialStr(raw, "action");
+    if (act !== null && raw.includes('"action"') && /"action"\s*:\s*"[^"]*"/.test(raw)) {
+      const side = /"side"\s*:\s*"[^"]*"/.test(raw) ? partialStr(raw, "side") : "";
+      const cls = act === "place_stop" || act === "place_limit" ? (side === "buy" ? "b-buy" : "b-sell") : "b-hold";
+      out.push(`<span class="badge ${cls}">${ACT[act] || act}${side ? (side === "buy" ? " · 多" : " · 空") : ""}</span>`);
+    }
+    if (cyc && /"cycle"\s*:\s*"[^"]*"/.test(raw)) out.push(cycleChip(cyc));
+    const nums = [["upper", "阻力", "c-res"], ["lower", "支撑", "c-sup"], ["entry", "入场", "c-entry"],
+                  ["sl", "止损", "c-sl"], ["tp1", "TP1", "c-tp"], ["tp2", "TP2", "c-tp"], ["skip", "跳过", ""]];
+    for (const [k, label, cls] of nums) {
+      const v = partialNum(raw, k);
+      if (v === null || (v === 0 && k !== "skip") || (k === "skip" && !v)) continue;
+      out.push(`<span class="chip"><span>${label}</span><b class="${cls}">${k === "skip" ? v + " 根" : v.toFixed(2)}</b></span>`);
+    }
+    return out.join("");
+  }
+
+  function makeSeg(d, instant) {
+    pane.querySelector("#streamEmpty")?.remove();
+    const el = document.createElement("div");
+    el.className = "seg";
+    el.innerHTML = `<div class="seg-sep">${d.t ? hm(d.t) : ""} · <b>${PHASE_NAME[d.phase] || d.phase || "分析"}</b></div>
+      <div class="think" style="display:none"><span class="think-tag">THINKING · 思考</span><div class="think-txt"></div></div>
+      <div class="ana-chips"></div><div class="ana"></div>`;
+    pane.appendChild(el);
+    const g = { id: d.id, el, think: el.querySelector(".think"), thinkTxt: el.querySelector(".think-txt"),
+                chips: el.querySelector(".ana-chips"), ana: el.querySelector(".ana"),
+                rRaw: "", cRaw: "", rShown: 0, aShown: 0, chipSig: "", done: false };
+    segs.set(d.id, g);
+    while (segs.size > 8) { const [k, v] = segs.entries().next().value; v.el.remove(); segs.delete(k); }
+    feedSeg(g, d.reasoning || "", d.content || "");
+    if (instant) { g.rShown = g.rRaw.length; g.aShown = 1e9; }
+    if (d.done) g.done = true;
+    return g;
+  }
+  function feedSeg(g, r, c) { g.rRaw += r; g.cRaw += c; }
+
+  // 打字机：每帧把显示长度往真实长度推进，积压越多推得越快
+  function typeLoop() {
+    for (const g of segs.values()) {
+      const rTarget = g.rRaw.length;
+      if (g.rShown < rTarget) {
+        g.rShown = Math.min(rTarget, g.rShown + Math.max(2, Math.ceil((rTarget - g.rShown) / 10)));
+      }
+      if (g.rShown > 0) {
+        g.think.style.display = "";
+        g.thinkTxt.textContent = g.rRaw.slice(Math.max(0, g.rShown - 900), g.rShown);
+        g.thinkTxt.classList.toggle("long", g.thinkTxt.scrollHeight > g.thinkTxt.clientHeight + 2);
+        g.thinkTxt.scrollTop = g.thinkTxt.scrollHeight;
+      }
+      const reason = partialStr(g.cRaw, "reason") ?? "";
+      if (g.aShown < reason.length) g.aShown = Math.min(reason.length, g.aShown + Math.max(1, Math.ceil((reason.length - g.aShown) / 14)));
+      const shown = reason.slice(0, g.aShown);
+      const live = !g.done || g.aShown < reason.length;
+      const caret = live && g === liveSeg ? '<span class="caret"></span>' : "";
+      const html = esc(shown) + caret;
+      if (g.ana.__h !== html) { g.ana.innerHTML = html; g.ana.__h = html; }
+      const sig = g.cRaw.length;
+      if (sig !== g.chipSig) { g.chipSig = sig; const ch = chipsHtml(g.cRaw); if (g.chips.__h !== ch) { g.chips.innerHTML = ch; g.chips.__h = ch; } }
+    }
+    if (streamAtBottom) pane.scrollTop = pane.scrollHeight;
+    requestAnimationFrame(typeLoop);
+  }
+  requestAnimationFrame(typeLoop);
+
+  function setLive(on) { $("streamBox").classList.toggle("live", on); }
+
+  function connectStream() {
+    const es = new EventSource("/api/stream");
+    es.addEventListener("snapshot", e => {
+      const d = JSON.parse(e.data);
+      pane.querySelectorAll(".seg").forEach(x => x.remove()); segs.clear();
+      for (const x of d.log) if (!segs.has(x.id)) makeSeg(x, true);
+      const cur = d.cur;
+      if (cur && cur.id && !segs.has(cur.id) && (cur.reasoning || cur.content || !cur.done)) { liveSeg = makeSeg(cur, true); }
+      setLive(!!(cur && !cur.done));
+    });
+    es.addEventListener("start", e => {
+      const d = JSON.parse(e.data);
+      if (d.done && !d.reasoning && !d.content) return;   // 切换时的空段，不显示
+      liveSeg = segs.get(d.id) || makeSeg(d, false);
+      setLive(!d.done);
+    });
+    es.addEventListener("delta", e => {
+      const d = JSON.parse(e.data);
+      const g = segs.get(d.id); if (!g) return;
+      feedSeg(g, d.reasoning || "", d.content || "");
+      setLive(true);
+    });
+    es.addEventListener("end", e => {
+      const d = JSON.parse(e.data);
+      const g = segs.get(d.id); if (g) g.done = true;
+      setLive(false);
+    });
+    es.onerror = () => { setLive(false); };
+  }
+  connectStream();
+
+  function renderPosition(s) {
+    const p = s.position, o = s.pending;
+    $("posDot").classList.toggle("on", !!(p || o));
+    let h;
+    if (p) {
+      const R = p.float_R ?? 0;
+      const lo = Math.min(p.sl, p.tp2, p.entry), hi = Math.max(p.sl, p.tp2, p.entry);
+      const pos = v => ((v - lo) / ((hi - lo) || 1) * 100).toFixed(1);
+      const buy = p.side === "buy";
+      h = `<div class="card"><div class="card-h"><span class="card-t">POSITION · 模拟持仓</span>
+        <span class="badge ${buy ? "b-buy" : "b-sell"}">${buy ? "多单" : "空单"}</span></div>
+        <div class="muted small">浮动盈亏</div>
+        <div class="bigR" style="color:${R >= 0 ? C.up : C.down}">${R >= 0 ? "+" : ""}${R.toFixed(2)} R</div>
+        <div class="bar-track" style="background:linear-gradient(90deg, ${buy ? "rgba(255,92,122,.5), rgba(255,255,255,.06) 40%, rgba(46,230,182,.5)" : "rgba(46,230,182,.5), rgba(255,255,255,.06) 60%, rgba(255,92,122,.5)"})">
+          <span class="bar-mark" style="left:${pos(s.price)}%"></span>
+          <span class="bar-lbl" style="left:${pos(p.sl)}%;color:${C.sl}">SL</span>
+          <span class="bar-lbl" style="left:${pos(p.entry)}%;color:${C.entry}">入场</span>
+          <span class="bar-lbl" style="left:${pos(p.tp1)}%;color:${C.tp}">TP1</span>
+          <span class="bar-lbl" style="left:${pos(p.tp2)}%;color:${C.tp}">TP2</span></div>
+        <div class="kv"><div><span>入场</span><b class="c-entry">${fx(p.entry)}</b></div>
+        <div><span>止损</span><b class="c-sl">${fx(p.sl)}</b></div>
+        <div><span>TP1</span><b class="c-tp">${fx(p.tp1)}</b></div>
+        <div><span>TP2</span><b class="c-tp">${fx(p.tp2)}</b></div>
+        <div><span>每 R 风险</span><b>${fx(p.risk)}</b></div>
+        <div><span>半仓</span><b>${p.half_closed ? "TP1 已平一半" : "未平"}</b></div></div>
+        <div class="muted small">TP1 到了平一半；剩下一半用原止损扛到 TP2。</div></div>`;
+    } else if (o) {
+      const dist = s.price != null ? (o.entry - s.price) : null;
+      h = `<div class="card"><div class="card-h"><span class="card-t">ORDER · 挂单中</span>
+        <span class="badge ${o.side === "buy" ? "b-buy" : "b-sell"}">${o.kind === "stop" ? "突破单" : "限价单"} · ${o.side === "buy" ? "多" : "空"}</span></div>
+        <div class="kv"><div><span>挂单价</span><b class="c-entry">${fx(o.entry)}</b></div>
+        <div><span>距现价</span><b>${dist == null ? "—" : (dist >= 0 ? "+" : "") + dist.toFixed(2)}</b></div>
+        <div><span>止损</span><b class="c-sl">${fx(o.sl)}</b></div>
+        <div><span>TP1 / TP2</span><b class="c-tp small">${fx(o.tp1)} / ${fx(o.tp2)}</b></div></div>
+        <div class="muted small">每根收盘 AI 可以撤单或改价。</div></div>`;
+    } else {
+      h = `<div class="card"><div class="empty">空仓 · 没有挂单</div></div>`;
+    }
+    $("tab-position").innerHTML = h;
+  }
+
+  function tlItem(st) {
+    let time = st.t ? hm(st.kind === "decision" ? st.t + 900 : st.t) : "--:--";
+    let line, detail = "";
+    if (st.kind === "event") {
+      line = `<span class="badge b-ev">${EVT[st.event] || st.event}</span>` +
+        (st.event === "skip" ? `跳过 ${st.n} 根` : `${cycleChip(st.cycle)} 阻力 ${fx(st.upper)} · 支撑 ${fx(st.lower)}`);
+      detail = st.reason ? `<div class="reason">${esc(st.reason)}</div>` : "";
+    } else {
+      line = actBadge(st);
+      if (st.action === "filled") line += `@ ${fx(st.filled_at)}`;
+      else if (st.action === "auto_exit") line += `${esc(st.outcome || "")} @ ${fx(st.exit)}`;
+      else if (st.entry) line += `<span class="mono small">${fx(st.entry)} / SL ${fx(st.sl)}</span>`;
+      else line += `<span class="muted small">${esc((st.reason || "").slice(0, 26))}</span>`;
+      if (st.reason) detail = `<div class="reason">${esc(st.reason)}</div>`;
+    }
+    return `<div class="tl-item"><div class="tl-time">${time}</div><div><div class="tl-line">${line}</div>
+      <div class="tl-detail">${detail}</div></div></div>`;
+  }
+
+  let tlSig = "";
+  function renderTimeline(s) {
+    const sig = JSON.stringify([s.timeline.length, s.history.length, s.episode.id]);
+    if (sig === tlSig) return;
+    tlSig = sig;
+    let h = `<div class="tl-ep"><span>当前 · ${esc(s.episode.id || "—")}</span></div>`;
+    h += s.timeline.length ? [...s.timeline].reverse().map(tlItem).join("") : `<div class="empty">还没有动作</div>`;
+    for (const ep of [...s.history].reverse()) {
+      const R = ep.R == null ? "—" : (ep.R >= 0 ? "+" : "") + ep.R.toFixed(2) + "R";
+      h += `<div class="tl-ep"><span>${esc(ep.episode_id)} · ${esc(ep.outcome || "")}</span>
+        <span style="color:${ep.R > 0 ? C.up : ep.R < 0 ? C.down : "inherit"}">${R}</span></div>`;
+      h += [...ep.steps].reverse().filter(x => !(x.kind === "decision" && x.action === "hold")).map(tlItem).join("");
+    }
+    const box = $("tab-timeline");
+    box.innerHTML = h;
+    box.querySelectorAll(".tl-item").forEach(el => el.addEventListener("click", () => el.classList.toggle("open")));
+  }
+
+  function renderSummary(s) {
+    const d = s.last_decision;
+    if (!d) return;
+    let t = `${d.t ? hm(d.t + 900) : ""} · ${ACT[d.action] || d.action}`;
+    if (d.side) t += d.side === "buy" ? " 多" : " 空";
+    if (d.entry) t += ` @${fx(d.entry)}`;
+    if (d.reason) t += ` · ${d.reason}`;
+    $("summaryText").textContent = t;
+  }
+
+  async function loadTrace() {
+    $("traceBody").innerHTML = `<div class="muted small">加载中…</div>`;
+    let t;
+    try { t = await (await fetch("/api/trace", { cache: "no-store" })).json(); } catch { return; }
+    if (!t || !t.user) { $("traceBody").innerHTML = `<div class="empty">还没有发给 AI 的内容</div>`; return; }
+    const blk = (title, body, open) => `<details class="blk"${open ? " open" : ""}><summary>${title}（${(body || "").length} 字）</summary><pre>${esc(body || "（空）")}</pre></details>`;
+    const nCards = (t.cards_text || "").split("[例").length - 1;
+    $("traceBody").innerHTML =
+      `<div class="muted small" style="margin-bottom:8px">阶段：${t.phase === "plan" ? "开局判周期" : "逐根决策"}</div>` +
+      blk("AI 原始输出", t.raw_output, true) +
+      blk(`经验卡（${nCards} 张）`, t.cards_text) +
+      blk("当前行情 + 持仓（user）", t.user) +
+      blk("人设 + 全部参考资料（system）", t.system);
+  }
+
+  let toastTimer;
+  function toast(msg) {
+    const el = $("toast");
+    el.textContent = msg; el.classList.add("show");
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 4000);
+  }
+
+  /* ---------------- 交互 ---------------- */
+  $("tabs").addEventListener("click", e => {
+    const b = e.target.closest(".tab"); if (!b) return;
+    const tabs = [...document.querySelectorAll(".tab")];
+    tabs.forEach(x => x.classList.toggle("active", x === b));
+    $("tabThumb").style.transform = `translateX(${tabs.indexOf(b) * 100}%)`;
+    document.querySelectorAll(".tab-page").forEach(x => x.classList.toggle("active", x.id === "tab-" + b.dataset.tab));
+    if (b.dataset.tab === "full") loadTrace();
+  });
+  $("traceBtn").onclick = loadTrace;
+  $("sideBtn").onclick = () => $("main").classList.toggle("no-side");
+  $("h1Btn").onclick = () => $("h1Panel").classList.toggle("folded");
+  $("fitBtn").onclick = () => m15.timeScale().scrollToRealTime();
+  $("aiPill").onclick = async () => { try { await fetch("/api/toggle", { method: "POST" }); loadState(); } catch {} };
+
+  loadBars().then(loadState);
+  setInterval(loadState, 1000);
+  setInterval(loadBars, 2500);
+})();

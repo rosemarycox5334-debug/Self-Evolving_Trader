@@ -5,6 +5,10 @@ import numpy as np
 import pandas as pd
 from . import config as C
 
+# 实盘钩子：设为 callable(m15_close_time_s, n) -> DataFrame 时，
+# h1_closed_before 改从它取 H1（例如币安实时 K 线）。回测时保持 None。
+H1_PROVIDER = None
+
 
 @functools.lru_cache(maxsize=1)
 def load_m15() -> pd.DataFrame:
@@ -39,7 +43,10 @@ def load_h1() -> pd.DataFrame:
 def h1_closed_before(m15_time_s: int, n: int | None = None) -> pd.DataFrame:
     """取在给定 M15 时间点之前"已经完整收盘"的 H1，最近 n 根。
     防未来函数：只要 close_time <= m15_time_s 的 H1（当前还在走的那根 H1 不给）。
-    m15_time_s 用该 M15 根的收盘时间(time+900)判断。"""
+    m15_time_s 用该 M15 根的收盘时间(time+900)判断。
+    实盘时设置 H1_PROVIDER 钩子，改从实时行情取。"""
+    if H1_PROVIDER is not None:
+        return H1_PROVIDER(m15_time_s, n)
     h = load_h1()
     closed = h[h["close_time"] <= m15_time_s]
     if n:
