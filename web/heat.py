@@ -357,7 +357,7 @@ class HeatFeed:
         lo_m = int((now - W) // 60) * 60
         mins = self._recent_minutes(now - 2400)              # 最近 40 分钟，用来数"持续了多久"
         with self.lock:
-            b, started, ld = self.bin, self.started_at, self.last_depth
+            b, ld = self.bin, self.last_depth
         avg = self._avg_rows([r for m, r in mins.items() if m >= lo_m])
         tot = [x + y for x, y in avg.values() if x + y > 0]
         if len(tot) < 8:
@@ -369,8 +369,12 @@ class HeatFeed:
         prev = self._avg_rows(prev_rows) if len(prev_rows) >= 3 else {}   # 前 5 分钟，没攒够就不比
         pi = _fl(price, b)
         d = _dec(b)
-        span = min(float(W), now - started)
-        span_txt = f"{int(span)}秒" if span < 60 else f"{span / 60:.0f}分钟"
+        # 实际攒了多少张快照（每个分钟桶取其中最多的一格的次数，再相加），据此说"平均了多久"
+        n_snap = sum(max((c for _, _, c in row.values()), default=0)
+                     for m, row in mins.items() if m >= lo_m)
+        span = n_snap * DEPTH_SEC
+        head = ("当前快照" if span < 30 else
+                f"近{int(span)}秒平均" if span < 60 else f"近{span / 60:.0f}分钟平均")
         wmin = W // 60
 
         # 每个分钟桶的"普通档位"：用来判断某个格子是不是一直比别人高
@@ -399,8 +403,8 @@ class HeatFeed:
             n = persist(i, side)
             if n >= 40:
                 s += "，40分钟以上高于中位数2倍"
-            elif n >= 1:
-                s += f"，已连续{n}分钟高于中位数2倍"
+            elif n >= 3:                                      # 不到 3 个分钟桶说明攒的时间不够，不写
+                s += f"，已连续约{n}分钟高于中位数2倍"
             pq = prev.get(i, (0.0, 0.0))[side] if prev else 0.0
             if pq > 0:
                 s += f"，较前{wmin}分钟{(q - pq) / pq * 100:+.0f}%"
@@ -418,11 +422,11 @@ class HeatFeed:
             parts.append("卖单 " + "、".join(one(q, i, 1) for q, i in above))
         lines = []
         if parts:
-            lines.append(f"挂单墙(近{span_txt}平均，每格{b:g})：" + "；".join(parts))
+            lines.append(f"挂单墙({head}，每格{b:g})：" + "；".join(parts))
         else:
             mb = b_all[0][0] / med if b_all else 0.0
             ma = a_all[0][0] / med if a_all else 0.0
-            lines.append(f"挂单墙(近{span_txt}平均，每格{b:g})：没有超过中位数{TH:g}倍的价位"
+            lines.append(f"挂单墙({head}，每格{b:g})：没有超过中位数{TH:g}倍的价位"
                          f"（买方最大{mb:.1f}倍，卖方最大{ma:.1f}倍）")
 
         # 现价上下 1 个 ATR 内，买单总量 / 卖单总量
