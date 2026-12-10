@@ -161,7 +161,7 @@ def state_to_text(state) -> str:
         p = state.position
         return (f"持仓: {p.side} 入场{p.entry:.2f} 止损{p.sl:.2f} "
                 f"tp1={p.tp1:.2f} tp2={p.tp2:.2f} "
-                f"{'(tp1已平半仓,止损在保本)' if p.half_closed else ''}")
+                f"{'(tp1已平半仓,剩半仓用原止损扛向tp2)' if p.half_closed else ''}")
     if state.pending is not None:
         o = state.pending
         return (f"挂单: {o.kind} {o.side} 入场{o.entry:.2f} 止损{o.sl:.2f} "

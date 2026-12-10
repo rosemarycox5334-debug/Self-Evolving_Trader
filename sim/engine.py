@@ -145,32 +145,33 @@ def _exit_hit(pos: Position, bar, bar_time: int):
         else:
             return False, None, ""
 
-    # 已平半仓（或本根刚平）：剩半仓看 tp2 与保本止损(=entry)
-    be = pos.entry
-    hit_be = (lo <= be) if pos.side == "buy" else (hi >= be)
+    # 已平半仓（或本根刚平）：剩半仓不移保本,用原始止损扛到 tp2
+    # (回测: "扛原止损到tp2" 平均R最高 0.193 vs 现状保本 0.156)
+    sl = pos.sl
+    hit_sl = (lo <= sl) if pos.side == "buy" else (hi >= sl)
     hit_tp2 = (hi >= pos.tp2) if pos.side == "buy" else (lo <= pos.tp2)
     if pos.tp2 == pos.tp1:
         # tp2 等于 tp1：剩半仓也在 tp1 出，本根若已到 tp1 直接全平
         return True, pos.tp2, "止盈"
-    if hit_be and hit_tp2:
-        first = _which_first(pos, bar_time, be, pos.tp2)
+    if hit_sl and hit_tp2:
+        first = _which_first(pos, bar_time, sl, pos.tp2)
         if first == "sl":
-            return True, be, "保本"
+            return True, sl, "止损"
         return True, pos.tp2, "止盈"
     if hit_tp2:
         return True, pos.tp2, "止盈"
-    if hit_be:
-        return True, be, "保本"
+    if hit_sl:
+        return True, sl, "止损"
     return False, None, ""
 
 
 def _do_half_tp1(pos: Position):
-    """tp1 平半仓：记 0.5 * rr1 的 R，止损移到保本。"""
+    """tp1 平半仓：记 0.5 * rr1 的 R。剩半仓不移保本,仍用原始止损扛到 tp2。"""
     risk = abs(pos.entry - pos.sl)
     rr1 = abs(pos.tp1 - pos.entry) / risk if risk > 0 else 0.0
     pos.realized_R += 0.5 * rr1
     pos.half_closed = True
-    pos.sl = pos.entry  # 保本
+    # 止损保持不动（原始结构位止损）
 
 
 def _which_first(pos: Position, bar_time: int, sl_price: float, tp_price: float) -> str:
