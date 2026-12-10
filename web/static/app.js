@@ -200,8 +200,6 @@
     $("aiSub").textContent = err ? err.slice(0, 24) : sub;
   }
 
-  let selInit = false;
-  let selInit = false;
   function renderTop(s) {
     $("symName").textContent = s.symbol;
     $("tfChip").textContent = s.interval || "";
