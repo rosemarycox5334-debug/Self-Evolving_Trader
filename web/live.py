@@ -18,6 +18,7 @@ import pandas as pd
 
 from sim import config as C, data as D, cards as CARDS, labels as LAB
 from sim import llm as LLM
+from web import orderflow as OF
 from sim.engine import EpisodeRunner
 from sim.ai_decider import AIDecider
 from sim.runner import _chart_data
@@ -51,6 +52,7 @@ class LiveEngine:
         self.ai_busy = False
         self.ai_task = ""
         self.error = ""
+        self.orderflow_on = False               # 勾选：用订单流数据辅助判断
         self.history: list[dict] = []          # 已结束的实盘局（新的在后）
         self.pending_labels: list[str] = []
         self.started = False
@@ -146,6 +148,15 @@ class LiveEngine:
                 self.stream_log.append(dict(cur))
                 self.stream_log = self.stream_log[-12:]
             self.stream_cond.notify_all()
+
+    def _orderflow_ctx(self, phase: str) -> str:
+        """勾选了订单流辅助才取；取不到返回空串，决策照常。"""
+        if not self.orderflow_on:
+            return ""
+        try:
+            return OF.snapshot(self.symbol, self.interval)
+        except Exception:
+            return ""
 
     def stream_events(self):
         """SSE 生成器：先发快照，再按片段推增量。只比较长度，不排队，断线重连也不会乱。"""
@@ -280,6 +291,7 @@ class LiveEngine:
             self.ai.stream_open = self._open_stream      # 一根K线决策开始时开一段
             self.ai.stream_factory = self._make_sink     # 每次调用模型写入当前段，重试并进来
             self.ai.stream_end = self._flush_stream
+            self.ai.extra_context = self._orderflow_ctx  # 勾选时注入订单流辅助
             self.runner = EpisodeRunner(self.ai, self._next_id())
         self._set_busy(True, "开局判周期")
         self.runner.begin(df, last_idx)
@@ -301,6 +313,7 @@ class LiveEngine:
             "source": "binance", "sources": [["binance", "币安 U 本位永续"]],
             "atr_mult": C.ATR_MULT, "min_tp1_atr": C.MIN_TP1_ATR,
             "cards_per_side": C.CARDS_PER_SIDE, "min_tp1_retry": C.MAX_TP1_RETRY,
+            "orderflow": self.orderflow_on,
             "model": LLM.model_config(),
         }
 
@@ -313,6 +326,8 @@ class LiveEngine:
                 C.MIN_TP1_ATR = max(0.0, min(10.0, float(body["min_tp1_atr"]))); changed.append("TP1最小ATR")
             if "cards_per_side" in body:
                 C.CARDS_PER_SIDE = max(1, min(60, int(body["cards_per_side"]))); changed.append("发卡数")
+            if "orderflow" in body:
+                self.orderflow_on = bool(body["orderflow"]); changed.append("订单流辅助")
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": f"参数错误：{e}"}
         # 模型 base/model/key（key 留空=不改）

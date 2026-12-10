@@ -539,7 +539,10 @@
           <div class="stepper"><button data-f="cards_per_side" data-d="-5">−</button>
           <b id="vCards">${CFG.cards_per_side}</b><span>张</span>
           <button data-f="cards_per_side" data-d="5">+</button></div></div>
-        <div class="set-hint">每次决策给 AI 看多少张盈利卡 + 多少张亏损卡。</div></div>
+        <div class="set-hint">每次决策给 AI 看多少张盈利卡 + 多少张亏损卡。</div>
+        <div class="set-row"><label>订单流/期权辅助</label>
+          <label class="switch"><input type="checkbox" id="setOF" ${CFG.orderflow ? "checked" : ""}><span class="slider"></span></label></div>
+        <div class="set-hint">勾选后，决策时取币安持仓量、主动买卖比、散户多空比、期权IV偏斜，拼成一句辅助信息发给 AI 参考（不是规则）。取不到的那类自动不发。</div></div>
 
       <div class="card"><div class="card-h"><span class="card-t">MODEL · 模型</span>
         <span class="muted small">${CFG.model && CFG.model.is_custom ? "自定义" : "默认网关"}</span></div>
@@ -574,6 +577,10 @@
       const r = await postCfg({ [f]: cur });
       if (r) { CFG = r.config; const el = { min_tp1_atr: "vMinTp1", atr_mult: "vAtr", cards_per_side: "vCards" }[f]; if (el) $(el).textContent = CFG[f]; }
     });
+    $("setOF").onchange = async () => {
+      const r = await postCfg({ orderflow: $("setOF").checked });
+      if (r) CFG = r.config;
+    };
     $("saveModel").onclick = async () => {
       const msg = $("modelMsg"); msg.textContent = "保存中…";
       const r = await postCfg({ model: {

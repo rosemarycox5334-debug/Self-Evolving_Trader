@@ -20,6 +20,7 @@ class AIDecider:
         self.usage = {"prompt": 0, "completion": 0, "calls": 0}
         self.last_cycle = "震荡区间"   # 上一根模型报告的周期，用于选 seed/卡
         self.last_trace = None          # 最近一次调用的回放数据(prompt/卡/原始输出)
+        self.extra_context = None       # 实盘：callable(phase)->str，附加上下文(如订单流)，回测为None
         self.stream_sink = None         # 兼容旧接口：callable(piece,kind)
         self.stream_open = None         # 实盘：callable(phase)，一根K线决策开始时开一段
         self.stream_factory = None      # 实盘：callable(phase, try_idx)->sink，写入当前段
@@ -54,11 +55,23 @@ class AIDecider:
         self.usage["completion"] += usage.get("completion_tokens", 0)
         self.usage["calls"] += 1
 
+    def _extra(self, phase: str) -> str:
+        """实盘附加上下文(订单流等)；回测返回空串。"""
+        if self.extra_context is None:
+            return ""
+        try:
+            return self.extra_context(phase) or ""
+        except Exception:
+            return ""
+
     def plan(self, warmup: pd.DataFrame) -> ZonePlan:
         atr = float(warmup["atr"].iloc[-1])
         min_width = C.MIN_TP1_ATR * atr          # 区间上下价距离至少这么宽（点数）
         # 程序先算好"至少间隔多少点"，直接写进提示词，AI 不用自己估 ATR。
         system, user = P.build_plan_prompt(warmup, min_gap=min_width, atr=atr)
+        ox = self._extra("plan")
+        if ox:
+            user = user + "\n\n【订单流/期权辅助（参考，不是规则）】\n" + ox
 
         self._begin_turn("plan")
         try:
@@ -137,6 +150,9 @@ class AIDecider:
         # 把"至少多少点"直接写进提示词，AI 不用自己估 ATR。
         system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text,
                                              min_tp1_pts=min_tp1_pts, atr=atr)
+        ox = self._extra("decide")
+        if ox:
+            user = user + "\n\n【订单流/期权辅助（参考，不是规则）】\n" + ox
 
         self._begin_turn("decide")
         d, raw = self._ask_json(system, user, self.mtd, "decide")

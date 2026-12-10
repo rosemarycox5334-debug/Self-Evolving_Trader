@@ -129,6 +129,15 @@ button { font: inherit; color: inherit; }
 .txt::placeholder { color: rgba(140,160,185,.5); }
 .txt.w { min-width: 190px; flex: 1; }
 .set-row .txt.w { max-width: 62%; }
+.switch { position: relative; display: inline-block; width: 42px; height: 23px; }
+.switch input { opacity: 0; width: 0; height: 0; }
+.switch .slider { position: absolute; inset: 0; cursor: pointer; border-radius: 23px;
+  background: rgba(120,150,180,.25); border: 1px solid rgba(120,150,180,.3); transition: .2s; }
+.switch .slider::before { content: ""; position: absolute; height: 17px; width: 17px; left: 2px; bottom: 2px;
+  border-radius: 50%; background: #c9d4e2; transition: .2s; }
+.switch input:checked + .slider { background: linear-gradient(180deg, rgba(94,234,212,.9), rgba(60,200,180,.8));
+  border-color: rgba(94,234,212,.7); box-shadow: 0 0 10px rgba(94,234,212,.35); }
+.switch input:checked + .slider::before { transform: translateX(19px); background: #04120f; }
 .sym-row { display: flex; gap: 6px; }
 .sym-pick .sym-row { display: flex; align-items: center; gap: 8px; }
 .sym-row .sym-name { font: 700 15px var(--display); letter-spacing: .06em; }
