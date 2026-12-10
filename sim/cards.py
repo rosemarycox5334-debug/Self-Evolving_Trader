@@ -246,6 +246,14 @@ def pick_cards(cycle: str, around_time: int | None = None) -> list[dict]:
     return wins[:C.CARDS_PER_SIDE] + losses[:C.CARDS_PER_SIDE]
 
 
+def _tail_bars(s: str, n: int) -> str:
+    """卡里存的 K 线串(o,h,l,c,ema;...)取最后 n 根。"""
+    if not s:
+        return s
+    parts = s.split(";")
+    return ";".join(parts[-n:]) if len(parts) > n else s
+
+
 def pick_cards_text(cycle: str, around_time: int | None = None) -> str:
     chosen = pick_cards(cycle, around_time)
     if not chosen:
@@ -255,10 +263,12 @@ def pick_cards_text(cycle: str, around_time: int | None = None) -> str:
         d = c["decision"]
         res = c["result"]
         tag = "赢" if res["R"] > 0 else "亏"
+        h1 = _tail_bars(c.get("h1_bars", ""), C.CARD_SHOW_H1)
+        m15 = _tail_bars(c["bars"], C.CARD_SHOW_M15)
         lines.append(
             f"[例{i} {tag} R={res['R']} 周期={c['cycle']}]\n"
-            + (f"当时H1大周期(开高低收ema20): {c['h1_bars']}\n" if c.get("h1_bars") else "")
-            + f"当时M15(开高低收ema20): {c['bars']}\n"
+            + (f"当时H1大周期(开高低收ema20,最近{C.CARD_SHOW_H1}根): {h1}\n" if h1 else "")
+            + f"当时M15(开高低收ema20,最近{C.CARD_SHOW_M15}根): {m15}\n"
             f"当时的想法: {c['reason']}\n"
             f"当时决策: {d['action']} {d['side']} 入场{d['entry']} 止损{d['sl']} tp1={d['tp1']} tp2={d['tp2']}\n"
             f"最终结果: {res['outcome']} R={res['R']}"

@@ -57,6 +57,10 @@ COMPRESS_KEEP = 15            # 压缩后每侧留几张（让 AI 选）
 OVERLAP_EXCLUDE_DAYS = 3        # 发卡时排除与当前局时间窗前后各 N 天重叠的卡
 COMPRESSED_OUT_DIR = CARDS_DIR / "compressed_out"   # 被压缩掉的卡归档到这里（不删）
 COMPRESS_LOG = CARDS_DIR / "_compress_log.jsonl"     # 每次压缩记录：留谁删谁+AI理由
+# 发卡给 AI 参考时,卡里 K 线截到这么多根(存的仍是100/80,发时取尾部);
+# 决策看的实时行情不受影响,仍是 CONTEXT_BARS/H1_CONTEXT_BARS
+CARD_SHOW_M15 = 60
+CARD_SHOW_H1 = 50
 
 # 成交：点差/滑点/手续费先不考虑
 # 同一根 K 线里同时碰到止损和止盈时，用 tick 判断谁先到
