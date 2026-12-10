@@ -262,7 +262,7 @@
       <div class="phase-main">${ph[1]}${s.ai.phase === "skipping" ? ` · 剩 ${s.ai.skip_left} 根` : ""}</div>
       <div class="phase-sub">${ph[2]}</div></div></div></div>`;
     const p = s.plan;
-    if (p) {
+    if (p && s.ai.phase !== "skipping") {
       h += `<div class="card"><div class="card-h"><span class="card-t">ZONE · 区间</span>${cycleChip(p.cycle)}</div>
         <div class="kv"><div><span>阻力</span><b class="c-res">${fx(p.upper)}</b></div>
         <div><span>支撑</span><b class="c-sup">${fx(p.lower)}</b></div>
