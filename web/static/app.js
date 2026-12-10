@@ -676,7 +676,10 @@
         <div class="set-hint">每次决策给 AI 看多少张盈利卡 + 多少张亏损卡。</div>
         <div class="set-row"><label>订单流/期权辅助</label>
           <label class="switch"><input type="checkbox" id="setOF" ${CFG.orderflow ? "checked" : ""}><span class="slider"></span></label></div>
-        <div class="set-hint">勾选后，决策时取币安持仓量、主动买卖比、散户多空比、期权墙/IV，再加上挂单墙和成交量分布，拼成几行只有数字的辅助信息发给 AI 参考（不是规则）。取不到的那类自动不发。</div></div>
+        <div class="set-hint">勾选后，决策时取币安持仓量、主动买卖比、散户多空比、期权墙/IV，拼成一行只有数字的辅助信息发给 AI 参考（不是规则）。取不到的那类自动不发。</div>
+        <div class="set-row"><label>热力图/成交量辅助</label>
+          <label class="switch"><input type="checkbox" id="setHeatAI" ${CFG.heat_ai ? "checked" : ""}><span class="slider"></span></label></div>
+        <div class="set-hint">勾选后，把挂单热力图和成交量分布变成数字发给 AI：挂单墙（含已持续多久、较前 5 分钟的变化）、现价上下 1 个 ATR 内的买卖挂单量比，以及成交量分布（POC、价值区、现价位置、高/低成交量价位）。和上面的开关各管各的；图上显不显示由下面"图上显示"管。</div></div>
 
       <div class="card"><div class="card-h"><span class="card-t">CHART · 图上显示</span></div>
         <div class="set-row"><label>挂单热力图</label>
@@ -721,6 +724,10 @@
     });
     $("setOF").onchange = async () => {
       const r = await postCfg({ orderflow: $("setOF").checked });
+      if (r) CFG = r.config;
+    };
+    $("setHeatAI").onchange = async () => {
+      const r = await postCfg({ heat_ai: $("setHeatAI").checked });
       if (r) CFG = r.config;
     };
     $("setHeat").onchange = () => {

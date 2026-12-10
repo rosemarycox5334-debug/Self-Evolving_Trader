@@ -53,7 +53,8 @@ class LiveEngine:
         self.ai_busy = False
         self.ai_task = ""
         self.error = ""
-        self.orderflow_on = False               # 勾选：用订单流数据辅助判断
+        self.orderflow_on = False               # 勾选：用订单流/期权数据辅助判断
+        self.heat_ai_on = False                 # 勾选：把挂单热力图/成交量分布的数字发给 AI
         self.heat = HEAT.HeatFeed()             # 挂单热力图 + 成交量分布的数据源
         self.history: list[dict] = []          # 已结束的实盘局（新的在后）
         self.pending_labels: list[str] = []
@@ -153,19 +154,19 @@ class LiveEngine:
             self.stream_cond.notify_all()
 
     def _orderflow_ctx(self, phase: str) -> str:
-        """勾选了订单流辅助才取；取不到返回空串，决策照常。"""
-        if not self.orderflow_on:
-            return ""
+        """订单流/期权 与 挂单热力图/成交量分布，各有一个开关；取不到的部分跳过，都关就返回空串。"""
         parts = []
-        try:
-            parts.append(OF.snapshot(self.symbol, self.interval))
-        except Exception:
-            pass
-        try:
-            atr = float(self.m15["atr"].iloc[-1])
-            parts.append(self.heat.ai_text(self.price, atr))
-        except Exception:
-            pass
+        if self.orderflow_on:
+            try:
+                parts.append(OF.snapshot(self.symbol, self.interval))
+            except Exception:
+                pass
+        if self.heat_ai_on:
+            try:
+                atr = float(self.m15["atr"].iloc[-1])
+                parts.append(self.heat.ai_text(self.price, atr))
+            except Exception:
+                pass
         return "\n".join(p for p in parts if p)
 
     def stream_events(self):
@@ -324,6 +325,7 @@ class LiveEngine:
             "atr_mult": C.ATR_MULT, "min_tp1_atr": C.MIN_TP1_ATR,
             "cards_per_side": C.CARDS_PER_SIDE, "min_tp1_retry": C.MAX_TP1_RETRY,
             "orderflow": self.orderflow_on,
+            "heat_ai": self.heat_ai_on,
             "model": LLM.model_config(),
         }
 
@@ -338,6 +340,8 @@ class LiveEngine:
                 C.CARDS_PER_SIDE = max(1, min(60, int(body["cards_per_side"]))); changed.append("发卡数")
             if "orderflow" in body:
                 self.orderflow_on = bool(body["orderflow"]); changed.append("订单流辅助")
+            if "heat_ai" in body:
+                self.heat_ai_on = bool(body["heat_ai"]); changed.append("热力图/成交量辅助")
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": f"参数错误：{e}"}
         # 模型 base/model/key（key 留空=不改）

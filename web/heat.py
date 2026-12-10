@@ -60,7 +60,7 @@ def _rng(i: int, b: float, d: int) -> str:
 
 # ---------------- 成交量分布计算（纯函数，方便单测） ----------------
 
-def vp_calc(bars: list[tuple], b0: float) -> dict | None:
+def vp_calc(bars: list[tuple], b0: float, hours: int = VP_HOURS) -> dict | None:
     """bars: [(high, low, volume), ...]。返回成交量分布；没数据返回 None。"""
     bars = [x for x in bars if x[2] > 0]
     if not bars:
@@ -111,7 +111,7 @@ def vp_calc(bars: list[tuple], b0: float) -> dict | None:
         "poc": round((i0 + poc + 0.5) * vb, 8),
         "val": round((i0 + lo_j) * vb, 8),
         "vah": round((i0 + hi_j + 1) * vb, 8),
-        "hours": VP_HOURS,
+        "hours": hours,
         "_total": total,
         "_hvn": [(i0 + j, vol[j] / total * 100) for j in hvn[:8]],
     }
@@ -132,7 +132,7 @@ class HeatFeed:
         self.k1: dict[int, tuple] = {}
         self.last_depth: dict | None = None
         self._need_backfill = False
-        self._vp_cache: tuple = (0.0, -1, None)
+        self._vp_cache: dict = {}
         self._threads: list[threading.Thread] = []
         self.error = ""
 
@@ -157,7 +157,7 @@ class HeatFeed:
             self.last_depth = None
             self.started_at = time.time()
             self._need_backfill = True
-            self._vp_cache = (0.0, -1, None)
+            self._vp_cache = {}
             self.error = ""
 
     # ---- 后台线程 ----
@@ -303,19 +303,20 @@ class HeatFeed:
             out.append({"t": cs, "c": cells})
         return out
 
-    def profile(self) -> dict | None:
+    def profile(self, hours: int | None = None) -> dict | None:
+        hours = hours or VP_HOURS
         now = time.time()
         with self.lock:
-            ts, g, res = self._vp_cache
-            if res is not None and g == self.gen and now - ts < 5:
-                return res
-            cut = now - VP_HOURS * 3600
+            hit = self._vp_cache.get(hours)
+            if hit and hit[1] == self.gen and now - hit[0] < 5:
+                return hit[2]
+            cut = now - hours * 3600
             bars = [v for t, v in self.k1.items() if t >= cut]
             b0, gen = self.bin, self.gen
-        res = vp_calc(bars, b0)
+        res = vp_calc(bars, b0, hours)
         with self.lock:
             if gen == self.gen:
-                self._vp_cache = (now, gen, res)
+                self._vp_cache[hours] = (now, gen, res)
         return res
 
     def payload(self, tf_sec: int, since: int, price: float | None) -> dict:
@@ -331,46 +332,119 @@ class HeatFeed:
                 "depth": ld, "ts": int(time.time()), "error": err}
 
     # ---- 给 AI：只给数字和中性描述 ----
-    def _wall_text(self, price: float) -> str:
-        now = time.time()
-        lo_m = int((now - WALL_WINDOW_SEC) // 60) * 60
-        agg: dict[int, list] = {}
+    def _recent_minutes(self, since: float) -> dict[int, dict]:
+        """拷出 since 之后的分钟桶（持锁拷贝，不和入库线程抢）。"""
         with self.lock:
-            b = self.bin
-            for m, row in self.minutes.items():
-                if m < lo_m:
-                    continue
-                for i, (bq, aq, c) in row.items():
-                    t = agg.get(i)
-                    if t is None:
-                        agg[i] = [bq, aq, c]
-                    else:
-                        t[0] += bq; t[1] += aq; t[2] += c
-        avg = {i: (v[0] / v[2], v[1] / v[2]) for i, v in agg.items() if v[2] > 0}
+            return {m: {i: (v[0], v[1], v[2]) for i, v in row.items()}
+                    for m, row in self.minutes.items() if m >= since}
+
+    @staticmethod
+    def _avg_rows(rows) -> dict[int, tuple]:
+        """多个分钟桶求平均：格子 -> (平均买单量, 平均卖单量)。"""
+        agg: dict[int, list] = {}
+        for row in rows:
+            for i, (bq, aq, c) in row.items():
+                t = agg.get(i)
+                if t is None:
+                    agg[i] = [bq, aq, c]
+                else:
+                    t[0] += bq; t[1] += aq; t[2] += c
+        return {i: (v[0] / v[2], v[1] / v[2]) for i, v in agg.items() if v[2] > 0}
+
+    def _wall_text(self, price: float, atr: float | None) -> str:
+        now = time.time()
+        W = WALL_WINDOW_SEC
+        lo_m = int((now - W) // 60) * 60
+        mins = self._recent_minutes(now - 2400)              # 最近 40 分钟，用来数"持续了多久"
+        with self.lock:
+            b, started, ld = self.bin, self.started_at, self.last_depth
+        avg = self._avg_rows([r for m, r in mins.items() if m >= lo_m])
         tot = [x + y for x, y in avg.values() if x + y > 0]
         if len(tot) < 8:
             return ""
         med = statistics.median(tot)
         if med <= 0:
             return ""
+        prev_rows = [r for m, r in mins.items() if lo_m - W <= m < lo_m]
+        prev = self._avg_rows(prev_rows) if len(prev_rows) >= 3 else {}   # 前 5 分钟，没攒够就不比
         pi = _fl(price, b)
         d = _dec(b)
-        span = min(float(WALL_WINDOW_SEC), now - self.started_at)
+        span = min(float(W), now - started)
         span_txt = f"{int(span)}秒" if span < 60 else f"{span / 60:.0f}分钟"
-        below = sorted(((bq, i) for i, (bq, aq) in avg.items() if i < pi and bq > 0), reverse=True)[:2]
-        above = sorted(((aq, i) for i, (bq, aq) in avg.items() if i > pi and aq > 0), reverse=True)[:2]
+        wmin = W // 60
 
-        def one(q: float, i: int) -> str:
+        # 每个分钟桶的"普通档位"：用来判断某个格子是不是一直比别人高
+        med_m = {}
+        for m, row in mins.items():
+            ts_ = [(bq + aq) / c for bq, aq, c in row.values() if c > 0 and bq + aq > 0]
+            if len(ts_) >= 8:
+                med_m[m] = statistics.median(ts_)
+        order = sorted(mins, reverse=True)                   # 新 -> 旧
+
+        def persist(i: int, side: int) -> int:               # side 0=买 1=卖；连续几分钟 >= 2 倍中位数
+            n, last_m = 0, None
+            for m in order:
+                if last_m is not None and last_m - m > 120:  # 中间断档就不算连续
+                    break
+                cell, mm = mins[m].get(i), med_m.get(m)
+                if not cell or not mm or cell[2] <= 0 or cell[side] / cell[2] < 2 * mm:
+                    break
+                n += 1
+                last_m = m
+            return n
+
+        def one(q: float, i: int, side: int) -> str:
             mid = (i + 0.5) * b
-            return f"{_rng(i, b, d)}（量{q:.0f}，约为中位数的{q / med:.0f}倍，距现价{mid - price:+.{d}f}）"
+            s = f"{_rng(i, b, d)}（量{q:.0f}，约为中位数的{q / med:.0f}倍，距现价{mid - price:+.{d}f}"
+            n = persist(i, side)
+            if n >= 40:
+                s += "，40分钟以上高于中位数2倍"
+            elif n >= 1:
+                s += f"，已连续{n}分钟高于中位数2倍"
+            pq = prev.get(i, (0.0, 0.0))[side] if prev else 0.0
+            if pq > 0:
+                s += f"，较前{wmin}分钟{(q - pq) / pq * 100:+.0f}%"
+            return s + "）"
+
+        TH = 2.0                                             # 至少是中位数的几倍才算"墙"
+        b_all = sorted(((bq, i) for i, (bq, aq) in avg.items() if i < pi and bq > 0), reverse=True)
+        a_all = sorted(((aq, i) for i, (bq, aq) in avg.items() if i > pi and aq > 0), reverse=True)
+        below = [x for x in b_all[:2] if x[0] >= TH * med]
+        above = [x for x in a_all[:2] if x[0] >= TH * med]
         parts = []
         if below:
-            parts.append("买单 " + "、".join(one(q, i) for q, i in below))
+            parts.append("买单 " + "、".join(one(q, i, 0) for q, i in below))
         if above:
-            parts.append("卖单 " + "、".join(one(q, i) for q, i in above))
-        if not parts:
-            return ""
-        return f"挂单墙(近{span_txt}平均，每格{b:g})：" + "；".join(parts)
+            parts.append("卖单 " + "、".join(one(q, i, 1) for q, i in above))
+        lines = []
+        if parts:
+            lines.append(f"挂单墙(近{span_txt}平均，每格{b:g})：" + "；".join(parts))
+        else:
+            mb = b_all[0][0] / med if b_all else 0.0
+            ma = a_all[0][0] / med if a_all else 0.0
+            lines.append(f"挂单墙(近{span_txt}平均，每格{b:g})：没有超过中位数{TH:g}倍的价位"
+                         f"（买方最大{mb:.1f}倍，卖方最大{ma:.1f}倍）")
+
+        # 现价上下 1 个 ATR 内，买单总量 / 卖单总量
+        if atr and atr > 0:
+            lo_i, hi_i = _fl(price - atr, b), _fl(price + atr, b)
+
+            def band(av):
+                B = sum(av[i][0] for i in range(lo_i, pi) if i in av)
+                A = sum(av[i][1] for i in range(pi + 1, hi_i + 1) if i in av)
+                return B, A
+            B, A = band(avg)
+            if B > 0 and A > 0:
+                s = f"现价±1ATR内挂单量：买{B:.0f}/卖{A:.0f}（买卖比{B / A:.2f}"
+                if prev:
+                    Bp, Ap = band(prev)
+                    if Bp > 0 and Ap > 0:
+                        s += f"，前{wmin}分钟{Bp / Ap:.2f}"
+                s += "）"
+                if ld and (ld["lo"] > price - atr or ld["hi"] < price + atr):
+                    s += f"，快照只覆盖{ld['lo']:.{d}f}-{ld['hi']:.{d}f}"
+                lines.append(s)
+        return "\n".join(lines)
 
     def _vp_text(self, price: float, atr: float | None) -> str:
         vp = self.profile()
@@ -378,8 +452,26 @@ class HeatFeed:
             return ""
         vb = vp["bin"]
         d = _dec(vb)
+        poc, val, vah = vp["poc"], vp["val"], vp["vah"]
+        where = "在价值区上方" if price > vah else "在价值区下方" if price < val else "在价值区内"
+        rows = vp["rows"]
+        up = sum(v for i, v in rows if (i + 0.5) * vb > price)
+        dn = sum(v for i, v in rows if (i + 0.5) * vb < price)
         s = (f"成交量分布(近{vp['hours']}小时，每格{vb:g}，按1分钟K线估算)："
-             f"POC {vp['poc']:.{d}f}；价值区(70%成交量) {vp['val']:.{d}f}-{vp['vah']:.{d}f}")
+             f"POC {poc:.{d}f}；价值区(70%成交量) {val:.{d}f}-{vah:.{d}f}；"
+             f"现价{price:.2f}{where}，距POC {price - poc:+.2f}")
+        if up + dn > 0:
+            s += f"；现价上方成交量占{up / (up + dn) * 100:.0f}%、下方占{dn / (up + dn) * 100:.0f}%"
+        lines = [s]
+
+        p8 = self.profile(8)                                 # 再给一个短窗口，看最近重心有没有移动
+        if p8:
+            b8 = p8["bin"]
+            d8 = _dec(b8)
+            lines.append(f"近8小时分布(每格{b8:g})：POC {p8['poc']:.{d8}f}；"
+                         f"价值区 {p8['val']:.{d8}f}-{p8['vah']:.{d8}f}")
+
+        det = []
         hv = vp.get("_hvn") or []
         if atr and atr > 0:
             hv = [h for h in hv if abs((h[0] + 0.5) * vb - price) <= 3 * atr]
@@ -387,15 +479,35 @@ class HeatFeed:
             hv = sorted(hv, key=lambda h: abs((h[0] + 0.5) * vb - price))
         hv = hv[:3]
         if hv:
-            s += "；现价上下3ATR内高成交量价位 " + "、".join(
-                f"{_rng(i, vb, d)}(占{pct:.1f}%)" for i, pct in hv)
-        return s
+            det.append("高成交量价位 " + "、".join(f"{_rng(i, vb, d)}(占{pct:.1f}%)" for i, pct in hv))
+        if atr and atr > 0 and rows:
+            rd = {i: v for i, v in rows}
+            mean_nz = sum(rd.values()) / len(rd)
+            lo_i = max(min(rd), _fl(price - 3 * atr, vb))
+            hi_i = min(max(rd), _fl(price + 3 * atr, vb))
+            runs, cur = [], None
+            for i in range(lo_i, hi_i + 1):                  # 连续几格成交量都很低 = 价格很少在这里停留
+                if rd.get(i, 0.0) <= 0.3 * mean_nz:
+                    cur = [i, i] if cur is None else [cur[0], i]
+                elif cur is not None:
+                    runs.append(cur)
+                    cur = None
+            if cur is not None:
+                runs.append(cur)
+            runs = [r for r in runs if r[1] - r[0] + 1 >= 2]
+            runs.sort(key=lambda r: abs((r[0] + r[1] + 1) / 2 * vb - price))
+            if runs:
+                det.append("低成交量带(量≤均值30%) " + "、".join(
+                    f"{r[0] * vb:.{d}f}-{(r[1] + 1) * vb:.{d}f}" for r in runs[:2]))
+        if det:
+            lines.append("现价上下3ATR内：" + "；".join(det))
+        return "\n".join(lines)
 
     def ai_text(self, price: float | None, atr: float | None) -> str:
         if not price:
             return ""
         parts = []
-        for fn in (lambda: self._wall_text(price), lambda: self._vp_text(price, atr)):
+        for fn in (lambda: self._wall_text(price, atr), lambda: self._vp_text(price, atr)):
             try:
                 t = fn()
             except Exception:
