@@ -28,9 +28,9 @@ HIGH_TF_LABEL = "H1"
 
 # 当前周期 -> 自动配的大周期（币安 interval 名）
 TF_PAIR = {
-    "5m": "30m", "15m": "1h", "30m": "2h", "1h": "4h", "4h": "1d",
+    "1m": "15m", "5m": "30m", "15m": "1h", "30m": "2h", "1h": "4h", "4h": "1d",
 }
-TF_SECONDS = {"5m": 300, "15m": 900, "30m": 1800, "1h": 3600,
+TF_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600,
               "2h": 7200, "4h": 14400, "1d": 86400}
 
 def set_timeframe(base_interval: str):
@@ -87,10 +87,16 @@ COMPRESS_KEEP = 30            # 压缩后每侧留几张（让 AI 选）
 OVERLAP_EXCLUDE_DAYS = 3        # 发卡时排除与当前局时间窗前后各 N 天重叠的卡
 COMPRESSED_OUT_DIR = CARDS_DIR / "compressed_out"   # 被压缩掉的卡归档到这里（不删）
 COMPRESS_LOG = CARDS_DIR / "_compress_log.jsonl"     # 每次压缩记录：留谁删谁+AI理由
-# 发卡给 AI 参考时,卡里 K 线截到这么多根(存的仍是100/80,发时取尾部);
-# 决策看的实时行情不受影响,仍是 CONTEXT_BARS/H1_CONTEXT_BARS
-CARD_SHOW_M15 = 60
-CARD_SHOW_H1 = 50
+# 经验卡里的 K 线（大小周期都一样）：共看 CARD_HIST_BARS 根，
+# 最近 CARD_RAW_BARS 根存原始数据(开高低收ema20量)，更早的那几十根只存程序算出的"关键结构"。
+# 决策看的实时行情不受影响,仍是 CONTEXT_BARS/H1_CONTEXT_BARS。
+CARD_HIST_BARS = 100
+CARD_RAW_BARS = 20
+CARD_PIVOT_ATR = 1.5            # 摆动高低点：和上一个摆动点至少差这么多个 ATR 才算
+CARD_PIVOT_MAX = 6              # 最多列几个摆动点（取最近的）
+CARD_VOL_SPIKE = 2.0            # 放量：成交量 >= 均量的这么多倍
+CARD_VOL_MAX = 3                # 最多列几根放量的
+CARD_AFTER_MAX = 10             # "之后发生了什么"最多列几步
 
 # 成交：点差/滑点/手续费先不考虑
 # 同一根 K 线里同时碰到止损和止盈时，用 tick 判断谁先到

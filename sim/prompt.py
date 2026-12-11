@@ -47,14 +47,20 @@ def _bars_core(df: pd.DataFrame, last_n: int | None = None) -> str:
     if last_n:
         df = df.tail(last_n)
     has_ema = "ema20" in df.columns
-    lines = ["序号 开 高 低 收 ema20" if has_ema else "序号 开 高 低 收"]
+    has_vol = "tick_volume" in df.columns
+    head = "序号 开 高 低 收" + (" ema20" if has_ema else "") + (" 量" if has_vol else "")
+    lines = [head]
     base = len(df)
     for k, (_, r) in enumerate(df.iterrows()):
         idx = k - base + 1  # ...-2,-1,0（0=最新一根）
+        row = f"{idx} {r['open']:.2f} {r['high']:.2f} {r['low']:.2f} {r['close']:.2f}"
         if has_ema and pd.notna(r["ema20"]):
-            lines.append(f"{idx} {r['open']:.2f} {r['high']:.2f} {r['low']:.2f} {r['close']:.2f} {r['ema20']:.2f}")
-        else:
-            lines.append(f"{idx} {r['open']:.2f} {r['high']:.2f} {r['low']:.2f} {r['close']:.2f}")
+            row += f" {r['ema20']:.2f}"
+        elif has_ema:
+            row += " -"                      # 前面 K 线不够算 ema20，占位，保证列对齐
+        if has_vol:
+            row += f" {r['tick_volume']:.0f}" if pd.notna(r["tick_volume"]) else " -"
+        lines.append(row)
     return "\n".join(lines)
 
 
@@ -69,8 +75,9 @@ def h1_text(m15_close_time: int) -> str:
 # ---------- 阶段一：开局 plan ----------
 
 PLAN_SYSTEM = """你是价格行为交易分析师。下面给你两个周期的 K 线（已隐藏日期和品种）：
-大周期 H1（已收盘，定大方向）和当前周期 M15（找入场）。每根给了：序号 开 高 低 收 ema20。
-最后一列 ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信息）。
+大周期 H1（已收盘，定大方向）和当前周期 M15（找入场）。每根给了：序号 开 高 低 收 ema20 量。
+ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信息）。
+量 是这根 K 线的成交量，只用来和前后几根比大小（放量/缩量），不同品种单位不同，不要看绝对数。
 先看 H1 定大方向（多头/空头/震荡），再看 M15 的具体结构。
 价格行为里 20EMA 很重要：强趋势里价格常沿 20EMA 走、回调到 20EMA 附近；震荡里价格在 20EMA 两侧反复穿越、均线走平。
 你的任务：判断当前 M15 的市场周期，并给出上下两个关键价格（上方阻力、下方支撑）。
@@ -117,8 +124,9 @@ def build_plan_prompt(warmup: pd.DataFrame, min_gap: float = 0.0,
 # ---------- 阶段二：逐根 decide ----------
 
 DECIDE_SYSTEM = """你是价格行为交易分析师，正在逐根 K 线做决策。日期和品种已隐藏。
-给你两个周期：大周期 H1（已收盘，定大方向）和当前周期 M15（逐根决策）。每根给了：序号 开 高 低 收 ema20。
-最后一列 ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信息）。
+给你两个周期：大周期 H1（已收盘，定大方向）和当前周期 M15（逐根决策）。每根给了：序号 开 高 低 收 ema20 量。
+ema20 是20根指数均线（只用该根及之前的收盘价算，无未来信息）。
+量 是这根 K 线的成交量，只用来和前后几根比大小（放量/缩量），不同品种单位不同，不要看绝对数。
 先用 H1 看大方向，再在 M15 上顺大方向找入场；结合 20EMA 看（收盘在均线哪一侧、是否回踩均线、均线斜率）。
 价格已经碰到你标的支撑或阻力区，现在每根新 K 线你都要做一个决策。
 
@@ -128,7 +136,9 @@ DECIDE_SYSTEM = """你是价格行为交易分析师，正在逐根 K 线做决�
 - place_limit：挂限价单（价格回到某价才成交）。
 - cancel：撤掉当前挂单。
 - modify：改持仓的止损或止盈。
-- close：平掉持仓。
+
+注意：你不能主动平仓。有持仓时，出场只靠止盈(tp1/tp2)、止损、或到时间自动平仓。
+如果你觉得该走了，就用 modify 把止损/止盈改到你想出场的结构位，让价格自己触发，不要想着手动平。
 
 下单死规则（必须遵守）：
 1. 必须给 entry、sl、tp1、tp2 四个价。tp1 可以等于 tp2。
@@ -143,14 +153,20 @@ DECIDE_SYSTEM = """你是价格行为交易分析师，正在逐根 K 线做决�
 - tp2 放更远的结构目标，让趋势单能拿得更远。
 - 总之：止损和止盈都按你对 K 线结构的判断来定价位，追求吃到结构性的一段行情，不要做只赚几跳的剥头皮单。
 
-每个决策都要写 reason（理由），说清你把止损止盈放在哪个结构位、为什么。
+每个决策都要写 reason（理由），说清你把止损止盈放在哪个结构位、为什么；
+也要说一下你为什么把支撑阻力(upper/lower)放在现在这两个价位。
+
+每一根都要重新给出当前你看到的上方阻力(upper)和下方支撑(lower)两个价位：
+按最新这根 K 线重新判断，不要照搬开局或上一根的值。价格跌破原支撑就把 lower 下移到新的结构位，
+突破原阻力就把 upper 上移。这两个价位只用来更新页面上的参考区间，不会动你已有的挂单或持仓。
+upper 与 lower 的距离至少要 {MIN_TP1_ATR} 个 ATR（太窄的区间不会被采用，会保持上一根）。
 
 下面的资料和过去的例子都只是参考，不是规则。你可以不照做，按你自己对这段行情的判断来。
 在 reason 里写清楚：你参考了什么，或者为什么没参考。
 
 只输出一个 JSON，不要任何别的文字：
-{"action":"上面六选一","side":"buy或sell(下单才填)","entry":数字,"sl":数字,"tp1":数字,"tp2":数字,"cycle":"当前你判断的周期","reason":"理由"}
-不下单的动作(hold/cancel/close)把价格字段填 0。
+{"action":"上面五选一","side":"buy或sell(下单才填)","entry":数字,"sl":数字,"tp1":数字,"tp2":数字,"upper":当前阻力价,"lower":当前支撑价,"cycle":"当前你判断的周期","reason":"理由"}
+不下单的动作(hold/cancel)把 entry/sl/tp1/tp2 填 0，但 upper/lower 每根都要给真实价位。
 """
 
 

@@ -32,15 +32,140 @@ def _archive_file(cycle: str) -> Path:
 
 
 def _bars_text(df: pd.DataFrame) -> str:
-    """每根格式：开,高,低,收,ema20（含 EMA20，无未来函数）。"""
+    """每根格式：开,高,低,收,ema20,量（含 EMA20 和成交量，无未来函数）。"""
     out = []
     has_ema = "ema20" in df.columns
+    has_vol = "tick_volume" in df.columns
     for _, r in df.iterrows():
-        if has_ema and pd.notna(r["ema20"]):
-            out.append(f"{r['open']:.2f},{r['high']:.2f},{r['low']:.2f},{r['close']:.2f},{r['ema20']:.2f}")
-        else:
-            out.append(f"{r['open']:.2f},{r['high']:.2f},{r['low']:.2f},{r['close']:.2f}")
+        row = f"{r['open']:.2f},{r['high']:.2f},{r['low']:.2f},{r['close']:.2f}"
+        if has_ema:
+            row += f",{r['ema20']:.2f}" if pd.notna(r["ema20"]) else ",-"
+        if has_vol:
+            row += f",{r['tick_volume']:.0f}" if pd.notna(r["tick_volume"]) else ",-"
+        out.append(row)
     return ";".join(out)
+
+
+# ---------- 关键结构（程序算，不用 AI，只用这段 K 线自己的数据，无未来函数）----------
+
+def _pivots(h: list, l: list, thr: float, k: int = 3) -> list[tuple]:
+    """摆动高低点。先找左右各 k 根内的极值，再按顺序去重：
+    连续两个同类只留更极端的；和上一个摆动点相差不到 thr 的反向点丢掉。"""
+    n = len(h)
+    cand = []
+    for i in range(k, n - k):
+        if h[i] >= max(h[i - k:i + k + 1]):
+            cand.append((i, "H", h[i]))
+        if l[i] <= min(l[i - k:i + k + 1]):
+            cand.append((i, "L", l[i]))
+    kept: list[tuple] = []
+    for i, t, p in cand:
+        if not kept:
+            kept.append((i, t, p))
+            continue
+        _, lt, lp = kept[-1]
+        if t == lt:
+            if (t == "H" and p > lp) or (t == "L" and p < lp):
+                kept[-1] = (i, t, p)
+        elif abs(p - lp) >= thr:
+            kept.append((i, t, p))
+    return kept
+
+
+def structure_text(seg: pd.DataFrame, n_total: int) -> str:
+    """把较早的一段 K 线压成几行"关键结构"。序号以整个窗口最新一根为 0（和提示词里一致）。
+    n_total = 整个窗口的根数（原始 + 这段），用来算序号。"""
+    if seg is None or len(seg) < 8:
+        return ""
+    lab = lambda t: t - (n_total - 1)           # 段内第 t 根 -> 相对序号（负数）
+    h = seg["high"].astype(float).tolist()
+    l = seg["low"].astype(float).tolist()
+    c = seg["close"].astype(float).tolist()
+    atr = 0.0
+    if "atr" in seg.columns and seg["atr"].notna().any():
+        atr = float(seg["atr"].dropna().iloc[-1])
+    if not atr > 0:
+        atr = sum(hh - ll for hh, ll in zip(h, l)) / len(h)
+    if not atr > 0:
+        return ""
+    hi_i = max(range(len(h)), key=lambda i: h[i])
+    lo_i = min(range(len(l)), key=lambda i: l[i])
+    net = (c[-1] - c[0]) / atr
+    line1 = (f"前{len(seg)}根: 高{h[hi_i]:.2f}({lab(hi_i)}) 低{l[lo_i]:.2f}({lab(lo_i)}) "
+             f"净{'涨' if net >= 0 else '跌'}{abs(net):.1f}ATR")
+    if "ema20" in seg.columns:
+        e = seg["ema20"].astype(float)
+        ok = e.notna()
+        if ok.sum() >= 2:
+            slope = (e[ok].iloc[-1] - e[ok].iloc[0]) / atr
+            direction = "向上" if slope > 0.5 else "向下" if slope < -0.5 else "走平"
+            above = int(((seg["close"].astype(float) > e) & ok).sum())
+            line1 += f" ema20{direction} 收在均线上方{above}/{int(ok.sum())}根"
+    lines = [line1]
+    pv = _pivots(h, l, C.CARD_PIVOT_ATR * atr)[-C.CARD_PIVOT_MAX:]
+    if pv:
+        lines.append("摆动: " + " ".join(f"{lab(i)}{'高' if t == 'H' else '低'}{p:.2f}" for i, t, p in pv))
+    if "tick_volume" in seg.columns:
+        v = seg["tick_volume"].astype(float).fillna(0).tolist()
+        mean = sum(v) / len(v) if v else 0
+        if mean > 0:
+            spikes = sorted(((x / mean, i) for i, x in enumerate(v) if x / mean >= C.CARD_VOL_SPIKE),
+                            reverse=True)[:C.CARD_VOL_MAX]
+            spikes.sort(key=lambda z: z[1])
+            txt = f"量: 均量{mean:.0f}"
+            if spikes:
+                txt += " 放量: " + " ".join(f"{lab(i)}({r:.1f}倍)" for r, i in spikes)
+            lines.append(txt)
+    return "\n".join(lines)
+
+
+def _zone_text(step: dict, ep: dict, atr: float) -> tuple[dict, str]:
+    """这一步当时的支撑阻力：价位 + 离这根收盘价几个 ATR。"""
+    z = (step.get("extra") or {}).get("zone") or {}
+    up = z.get("upper") or ep.get("upper")
+    lo = z.get("lower") or ep.get("lower")
+    if not up or not lo:
+        return {}, ""
+    close = float(step["bar"][3]) if step.get("bar") else None
+    rel = lambda p: ("" if close is None or atr <= 0 else
+                     f"(收盘{'上方' if p >= close else '下方'}{abs(p - close) / atr:.1f}ATR)")
+    return ({"upper": up, "lower": lo},
+            f"阻力 {up:.2f}{rel(up)} 支撑 {lo:.2f}{rel(lo)}")
+
+
+def _after_text(steps: list, idx: int, j: int, ep: dict) -> str:
+    """这个决策之后，这一局又发生了什么（只列动作，不列 hold）。"""
+    items = []
+    for s in steps[idx + 1:]:
+        if "event" in s:
+            if s["event"] == "rezone" and s.get("bar_index") is not None:
+                items.append(f"第{s['bar_index'] - j}根换区间")
+            continue
+        d = s.get("decision") or {}
+        a = d.get("action")
+        k = s.get("bar_index", j) - j
+        ex = s.get("extra") or {}
+        if a in ("place_stop", "place_limit"):
+            items.append(f"第{k}根挂{'多' if d.get('side') == 'buy' else '空'}"
+                         f"{'突破' if a == 'place_stop' else '限价'}单@{d.get('entry')}")
+        elif a == "cancel":
+            items.append(f"第{k}根撤单")
+        elif a == "modify":
+            parts = [f"{nm}{d[key]}" for nm, key in (("止损", "sl"), ("tp1=", "tp1"), ("tp2=", "tp2")) if d.get(key)]
+            items.append(f"第{k}根改单({' '.join(parts)})")
+        elif a == "filled":
+            items.append(f"第{k}根成交@{ex.get('filled_at')}")
+        elif a == "auto_exit":
+            half = "(tp1已平半仓)" if ex.get("half_closed") else ""
+            items.append(f"第{k}根{ex.get('outcome', '出场')}@{ex.get('exit')}{half}")
+    if len(items) > C.CARD_AFTER_MAX:
+        keep_head = C.CARD_AFTER_MAX // 2
+        items = items[:keep_head] + ["…"] + items[-(C.CARD_AFTER_MAX - keep_head):]
+    text = " → ".join(items) if items else "之后没有新动作"
+    lab = ep.get("labels") or {}
+    if lab.get("mfe_R") is not None:
+        text += f"（成交后最大浮盈{lab['mfe_R']}R 最大浮亏{lab.get('mae_R')}R）"
+    return text
 
 
 # ---------- 抽卡 ----------
@@ -56,31 +181,49 @@ def extract_cards_from_episode(ep_dict: dict, df: pd.DataFrame) -> list[dict]:
     if result_R is None:
         return cards  # 没成交的局不产卡
 
-    for s in ep_dict["steps"]:
-        if "decision" not in s:   # 跳过 init_zone / rezone 事件行
+    steps = ep_dict["steps"]
+    plan_reason = ep_dict.get("zone_plan_reason", "")
+    zone_reason = plan_reason            # 随事件往后走：最近一次 开局/换区间 的理由
+    raw_n, hist_n = C.CARD_RAW_BARS, C.CARD_HIST_BARS
+    for idx, s in enumerate(steps):
+        if "event" in s:
+            if s["event"] in ("init_zone", "rezone") and s.get("reason"):
+                zone_reason = s["reason"]
+            continue
+        if "decision" not in s:
             continue
         dec = s["decision"]
         act = dec["action"]
         if act not in ("place_stop", "place_limit", "modify", "cancel"):
             continue
         j = s["bar_index"]
-        ctx = df.iloc[max(0, j - C.CONTEXT_BARS + 1):j + 1]
+        win = df.iloc[max(0, j - hist_n + 1):j + 1]
         # 周期强制归到五类之一；AI 自由发挥的名字退回这局的周期
         raw_cycle = dec.get("cycle") or ""
         step_cycle = raw_cycle if raw_cycle in C.CYCLES else cycle
-        # 存当时 AI 看到的 H1 大周期（只含已收盘的，无未来函数）
+        # 当时 AI 看到的 H1 大周期（只含已收盘的，无未来函数）
         m15_close = int(df.iloc[j]["time"]) + C.BASE_TF_SEC
-        h1 = D.h1_closed_before(m15_close, C.H1_CONTEXT_BARS)
-        h1_bars = _bars_text(h1) if len(h1) else ""
+        h1 = D.h1_closed_before(m15_close, hist_n)
+        atr = float(df["atr"].iloc[j]) if "atr" in df.columns and pd.notna(df["atr"].iloc[j]) \
+            else float(ep_dict.get("atr") or 0)
+        zone, zone_txt = _zone_text(s, ep_dict, atr)
         cards.append({
             "card_id": f"{ep_dict['episode_id']}_b{j}",
             "cycle": step_cycle,
-            "bars": _bars_text(ctx),
-            "h1_bars": h1_bars,            # 当时的 H1 大周期
-            "reason": dec.get("reason", ""),   # 完整理由，不精简
+            "fmt": 2,
+            # 最近 raw_n 根原始数据 + 更早那几十根的"关键结构"（大小周期都一样）
+            "bars": _bars_text(win.tail(raw_n)),
+            "bars_struct": structure_text(win.iloc[:-raw_n], len(win)) if len(win) > raw_n else "",
+            "h1_bars": _bars_text(h1.tail(raw_n)) if len(h1) else "",
+            "h1_struct": structure_text(h1.iloc[:-raw_n], len(h1)) if len(h1) > raw_n else "",
+            "zone": zone,                      # 当时的支撑阻力价位
+            "zone_text": zone_txt,             # 带"离收盘几个ATR"的文字
+            "zone_reason": zone_reason,        # 开局/换区间时 AI 判断支撑阻力的理由
+            "reason": dec.get("reason", ""),   # 这一步决策的完整理由，不精简
             "decision": {"action": act, "side": dec.get("side", ""),
                          "entry": dec.get("entry", 0), "sl": dec.get("sl", 0),
                          "tp1": dec.get("tp1", 0), "tp2": dec.get("tp2", 0)},
+            "after": _after_text(steps, idx, j, ep_dict),   # 这一局后面发生了什么
             "result": {"outcome": outcome, "R": round(result_R, 4)},
             "meta": {"episode": ep_dict["episode_id"], "bar_index": j,
                      "real_time_start": ep_dict.get("real_time_start", 0)},
@@ -261,33 +404,40 @@ def pick_cards(cycle: str, around_time: int | None = None) -> list[dict]:
     return wins[:C.CARDS_PER_SIDE] + losses[:C.CARDS_PER_SIDE]
 
 
-def _tail_bars(s: str, n: int) -> str:
-    """卡里存的 K 线串(o,h,l,c,ema;...)取最后 n 根。"""
-    if not s:
-        return s
-    parts = s.split(";")
-    return ";".join(parts[-n:]) if len(parts) > n else s
+def _indent(s: str) -> str:
+    return "\n".join("  " + x for x in s.splitlines())
 
 
 def pick_cards_text(cycle: str, around_time: int | None = None) -> str:
     chosen = pick_cards(cycle, around_time)
     if not chosen:
         return ""
+    base, high = C.BASE_TF_LABEL, C.HIGH_TF_LABEL
+    raw_h = "开,高,低,收,ema20,量"
     lines = []
     for i, c in enumerate(chosen, 1):
         d = c["decision"]
         res = c["result"]
         tag = "赢" if res["R"] > 0 else "亏"
-        h1 = _tail_bars(c.get("h1_bars", ""), C.CARD_SHOW_H1)
-        m15 = _tail_bars(c["bars"], C.CARD_SHOW_M15)
-        lines.append(
-            f"[例{i} {tag} R={res['R']} 周期={c['cycle']}]\n"
-            + (f"当时H1大周期(开高低收ema20,最近{C.CARD_SHOW_H1}根): {h1}\n" if h1 else "")
-            + f"当时M15(开高低收ema20,最近{C.CARD_SHOW_M15}根): {m15}\n"
-            f"当时的想法: {c['reason']}\n"
-            f"当时决策: {d['action']} {d['side']} 入场{d['entry']} 止损{d['sl']} tp1={d['tp1']} tp2={d['tp2']}\n"
-            f"最终结果: {res['outcome']} R={res['R']}"
-        )
+        parts = [f"[例{i} {tag} R={res['R']} 周期={c['cycle']}]"]
+        if c.get("zone_text"):
+            parts.append(f"当时支撑阻力: {c['zone_text']}")
+        if c.get("zone_reason"):
+            parts.append(f"支撑阻力理由: {c['zone_reason']}")
+        for name, struct, raw in ((f"{high}大周期", c.get("h1_struct", ""), c.get("h1_bars", "")),
+                                  (f"{base}", c.get("bars_struct", ""), c.get("bars", ""))):
+            if struct:
+                parts.append(f"{name} 较早走势(只列关键结构):\n{_indent(struct)}")
+            if raw:
+                n = len(raw.split(";"))
+                parts.append(f"{name} 最近{n}根({raw_h}): {raw}")
+        parts.append(f"当时的想法: {c['reason']}")
+        parts.append(f"当时决策: {d['action']} {d['side']} 入场{d['entry']} 止损{d['sl']} "
+                     f"tp1={d['tp1']} tp2={d['tp2']}")
+        if c.get("after"):
+            parts.append(f"之后发生: {c['after']}")
+        parts.append(f"最终结果: {res['outcome']} R={res['R']}")
+        lines.append("\n".join(parts))
     return "\n\n".join(lines)
 
 

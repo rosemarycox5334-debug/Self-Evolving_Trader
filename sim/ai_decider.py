@@ -11,7 +11,7 @@ from .engine import ZonePlan, BarDecision, EpisodeState
 
 class AIDecider:
     def __init__(self, card_provider=None, around_time: int | None = None,
-                 max_tokens_plan=3000, max_tokens_decide=2048, temperature=0.3):
+                 max_tokens_plan=3000, max_tokens_decide=4096, temperature=0.3):
         self.card_provider = card_provider
         self.around_time = around_time
         self.mtp = max_tokens_plan
@@ -180,8 +180,8 @@ class AIDecider:
         if d is None:
             return BarDecision("hold", reason="模型两次无JSON，保守不动")
         action = d.get("action", "hold")
-        if action not in ("hold", "place_stop", "place_limit", "cancel", "modify", "close"):
-            action = "hold"
+        if action not in ("hold", "place_stop", "place_limit", "cancel", "modify"):
+            action = "hold"      # close(主动平仓)已禁用：AI 不能主动平，只靠止盈/止损/超时出场
         rep_cycle = d.get("cycle", "") or ""
         if rep_cycle in C.CYCLES:
             self.last_cycle = rep_cycle
@@ -194,6 +194,8 @@ class AIDecider:
             tp1=_f(d.get("tp1")),
             tp2=_f(d.get("tp2")),
             cycle=norm_cycle,
+            upper=_f(d.get("upper")),
+            lower=_f(d.get("lower")),
             reason=str(d.get("reason", ""))[:500],
         )
 

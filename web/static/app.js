@@ -53,6 +53,30 @@
   const h1e = h1.addLineSeries({ color: C.ema, lineWidth: 2, priceLineVisible: false,
                                  lastValueVisible: false, crosshairMarkerVisible: false });
 
+  // 副图：成交量柱（主周期每根的成交量，涨绿跌红）。和大周期二选一，设置里切换，默认成交量。
+  const h1v = h1.addHistogramSeries({ priceFormat: { type: "volume" }, priceLineVisible: false,
+                                      lastValueVisible: false });
+  let subMode = localStorage.getItem("subMode") === "htf" ? "htf" : "vol";
+  let lastH1Len = 0, baseTagTxt = "", highTagTxt = "";
+  const volBar = b => ({ time: b.time, value: b.vol ?? b.tick_volume ?? 0,
+                         color: b.close >= b.open ? "rgba(46,230,182,0.55)" : "rgba(255,92,122,0.55)" });
+
+  function applySubMode() {
+    const vol = subMode === "vol";
+    h1c.applyOptions({ visible: !vol }); h1e.applyOptions({ visible: !vol });
+    h1v.applyOptions({ visible: vol });
+    $("h1Title").textContent = vol ? "成交量" : "大方向";
+    $("highTag").textContent = vol ? baseTagTxt : highTagTxt;
+    const r = vol ? m15.timeScale().getVisibleLogicalRange()
+                  : (lastH1Len ? { from: lastH1Len - 120, to: lastH1Len + 8 } : null);
+    if (r) h1.timeScale().setVisibleLogicalRange(r);
+  }
+  // 成交量模式下，副图时间轴跟着主图走（两边根数一致，逻辑区间直接复用）
+  m15.timeScale().subscribeVisibleLogicalRangeChange(r => {
+    if (subMode === "vol" && r) h1.timeScale().setVisibleLogicalRange(r);
+  });
+  applySubMode();
+
   let barTimes = new Set();
   let lastM15Len = 0, lastM15T = 0, firstLoad = true, lastBarT = 0;
 
@@ -69,13 +93,20 @@
       barTimes = new Set(m.map(b => b.time));
       h1c.setData(d.h1.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close })));
       h1e.setData(d.h1.filter(b => b.ema20 != null).map(b => ({ time: b.time, value: b.ema20 })));
+      h1v.setData(d.m15.map(volBar));
+      lastH1Len = d.h1.length;
       if (firstLoad) {
         m15.timeScale().setVisibleLogicalRange({ from: m.length - 150, to: m.length + 14 });
-        h1.timeScale().setVisibleLogicalRange({ from: d.h1.length - 120, to: d.h1.length + 8 });
+        h1.timeScale().setVisibleLogicalRange(subMode === "vol"
+          ? { from: m.length - 150, to: m.length + 14 }
+          : { from: d.h1.length - 120, to: d.h1.length + 8 });
         firstLoad = false;
       }
     }
-    if (d.forming) { m15c.update(d.forming); barTimes.add(d.forming.time); }
+    if (d.forming) {
+      m15c.update(d.forming); barTimes.add(d.forming.time);
+      h1v.update(volBar(d.forming));            // 正在走的这根也显示成交量
+    }
     lastBarT = Math.max(lastM15T, d.forming ? d.forming.time : 0);
     if (d.forming_h1) h1c.update(d.forming_h1);
   }
@@ -359,8 +390,10 @@
       $("cdNum").textContent = `${pad(Math.floor(s.countdown / 60))}:${pad(s.countdown % 60)}`;
       $("cdProg").style.strokeDashoffset = (119.4 * s.countdown / (s.tf_sec || 900)).toFixed(1);
     }
-    $("baseTag").textContent = (s.interval || "").toUpperCase();
-    $("highTag").textContent = (s.high_interval || "").toUpperCase();
+    baseTagTxt = (s.interval || "").toUpperCase();
+    highTagTxt = (s.high_interval || "").toUpperCase();
+    $("baseTag").textContent = baseTagTxt;
+    $("highTag").textContent = subMode === "vol" ? baseTagTxt : highTagTxt;
     $("cdLabel").textContent = `${s.interval || ""} 收盘`;
     const cd = s.countdown != null ? `${pad(Math.floor(s.countdown / 60))}:${pad(s.countdown % 60)} 后收盘` : "";
     $("streamSub").textContent = a.paused ? "已暂停" : a.busy ? `分析中 · ${a.task}` : `等待下一根 · ${cd}`;
@@ -561,7 +594,7 @@
       const pos = v => ((v - lo) / ((hi - lo) || 1) * 100).toFixed(1);
       const buy = p.side === "buy";
       h = `<div class="card"><div class="card-h"><span class="card-t">POSITION · 模拟持仓</span>
-        <span class="badge ${buy ? "b-buy" : "b-sell"}">${buy ? "多单" : "空单"}</span></div>
+        <span class="badge ${buy ? "b-buy" : "b-sell"}">${buy ? "多单" : "空单"}${s.tentative_fill ? " · 已成交(收盘确认)" : ""}</span></div>
         <div class="muted small">浮动盈亏</div>
         <div class="bigR" style="color:${R >= 0 ? C.up : C.down}">${R >= 0 ? "+" : ""}${R.toFixed(2)} R</div>
         <div class="bar-track" style="background:linear-gradient(90deg, ${buy ? "rgba(255,92,122,.5), rgba(255,255,255,.06) 40%, rgba(46,230,182,.5)" : "rgba(46,230,182,.5), rgba(255,255,255,.06) 60%, rgba(255,92,122,.5)"})">
@@ -648,6 +681,14 @@
       + (CFG.presets.includes(CFG.symbol) ? "" : `<option value="${CFG.symbol}">${CFG.symbol}</option>`);
     const iv = CFG.intervals.map(x => `<option value="${x}">${x}</option>`).join("");
     $("tab-settings").innerHTML = `
+      <div class="card"><div class="card-h"><span class="card-t">ASSIST · AI 辅助数据</span></div>
+        <div class="set-row"><label>用订单流/期权数据辅助Ai判断</label>
+          <label class="switch"><input type="checkbox" id="setOF" ${CFG.orderflow ? "checked" : ""}><span class="slider"></span></label></div>
+        <div class="set-hint">勾选后，决策时取币安持仓量、主动买卖比、散户多空比、期权墙/IV，拼成一行只有数字的辅助信息发给 AI 参考（不是规则）。取不到的那类自动不发。</div>
+        <div class="set-row"><label>用挂单热力图/成交量分布图辅助Ai判断</label>
+          <label class="switch"><input type="checkbox" id="setHeatAI" ${CFG.heat_ai ? "checked" : ""}><span class="slider"></span></label></div>
+        <div class="set-hint">勾选后，把挂单热力图和成交量分布变成数字发给 AI：挂单墙（含已持续多久、较前 5 分钟的变化）、现价上下 1 个 ATR 内的买卖挂单量比，以及成交量分布（POC、价值区、现价位置、高/低成交量价位）。和上面的开关各管各的；图上显不显示由下面"图上显示"管。</div></div>
+
       <div class="card"><div class="card-h"><span class="card-t">SOURCE · 数据源</span></div>
         <div class="set-row"><label>数据源</label><select class="sel w" id="setSource" disabled>${sa}</select></div>
         <div class="set-hint">目前支持币安 U 本位永续；更多数据源以后再加。</div></div>
@@ -673,15 +714,15 @@
           <div class="stepper"><button data-f="cards_per_side" data-d="-5">−</button>
           <b id="vCards">${CFG.cards_per_side}</b><span>张</span>
           <button data-f="cards_per_side" data-d="5">+</button></div></div>
-        <div class="set-hint">每次决策给 AI 看多少张盈利卡 + 多少张亏损卡。</div>
-        <div class="set-row"><label>订单流/期权辅助</label>
-          <label class="switch"><input type="checkbox" id="setOF" ${CFG.orderflow ? "checked" : ""}><span class="slider"></span></label></div>
-        <div class="set-hint">勾选后，决策时取币安持仓量、主动买卖比、散户多空比、期权墙/IV，拼成一行只有数字的辅助信息发给 AI 参考（不是规则）。取不到的那类自动不发。</div>
-        <div class="set-row"><label>热力图/成交量辅助</label>
-          <label class="switch"><input type="checkbox" id="setHeatAI" ${CFG.heat_ai ? "checked" : ""}><span class="slider"></span></label></div>
-        <div class="set-hint">勾选后，把挂单热力图和成交量分布变成数字发给 AI：挂单墙（含已持续多久、较前 5 分钟的变化）、现价上下 1 个 ATR 内的买卖挂单量比，以及成交量分布（POC、价值区、现价位置、高/低成交量价位）。和上面的开关各管各的；图上显不显示由下面"图上显示"管。</div></div>
+        <div class="set-hint">每次决策给 AI 看多少张盈利卡 + 多少张亏损卡。</div></div>
 
       <div class="card"><div class="card-h"><span class="card-t">CHART · 图上显示</span></div>
+        <div class="set-row"><label>副图显示</label>
+          <select class="sel w" id="setSub">
+            <option value="vol">成交量</option><option value="htf">大周期 K 线</option></select></div>
+        <div class="set-hint">主图下面那一格。默认成交量；也可以换成大周期（${CFG.high_interval}）K 线看大方向。只改显示，不影响 AI。</div></div>
+
+      <div class="card"><div class="card-h"><span class="card-t">CHART · 图上叠加</span></div>
         <div class="set-row"><label>挂单热力图</label>
           <label class="switch"><input type="checkbox" id="setHeat" ${showHeat ? "checked" : ""}><span class="slider"></span></label></div>
         <div class="set-hint">画在 K 线下面。青色是买单，红色是卖单，越亮挂单越多。币安不给历史挂单，从服务启动那刻起攒；只覆盖现价附近。</div>
@@ -729,6 +770,11 @@
     $("setHeatAI").onchange = async () => {
       const r = await postCfg({ heat_ai: $("setHeatAI").checked });
       if (r) CFG = r.config;
+    };
+    $("setSub").value = subMode;
+    $("setSub").onchange = () => {
+      subMode = $("setSub").value === "htf" ? "htf" : "vol";
+      localStorage.setItem("subMode", subMode); applySubMode();
     };
     $("setHeat").onchange = () => {
       showHeat = $("setHeat").checked; localStorage.setItem("showHeat", showHeat ? "1" : "0"); applyHeatToggle();

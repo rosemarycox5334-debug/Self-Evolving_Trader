@@ -41,6 +41,8 @@ class BarDecision:
     tp2: float = 0.0
     reason: str = ""
     cycle: str = ""       # 这一根 AI 判断的周期
+    upper: float = 0.0    # 这一根 AI 重判的上方阻力（0=没给，不更新）
+    lower: float = 0.0    # 这一根 AI 重判的下方支撑（0=没给，不更新）
 
 
 class Decider(Protocol):
@@ -397,12 +399,34 @@ class EpisodeRunner:
         ctx = df.iloc[max(0, j - C.CONTEXT_BARS + 1):j + 1].reset_index(drop=True)
         dec = self.decider.decide(ctx, st)
         _apply_decision(dec, st)
+        # 每根用 AI 重判的支撑/阻力更新区间带（只更新显示参考，不动已有挂单/持仓）。
+        self._update_zone(dec, bar)
         trace = getattr(self.decider, "last_trace", None)
         self.ep.steps.append(_snap(j, bar, st, dec,
                                    extra={"zone": {"upper": self.plan.upper, "lower": self.plan.lower,
                                                    "upper_band": list(self.upper_band),
                                                    "lower_band": list(self.lower_band)},
                                           "trace": trace}))
+
+    def _update_zone(self, dec: "BarDecision", bar):
+        """AI 每根给的 upper/lower 重判支撑阻力：更新 plan 和区间带（显示用）。
+        两个价都要有效(>0)、上>下、且宽度 >= MIN_TP1_ATR*ATR 才更新；
+        否则保持上一根（和开局 plan 的区间宽度下限一致，避免突然变得太窄）。
+        不碰 st.pending/st.position。"""
+        up, lo = dec.upper, dec.lower
+        if up and lo:
+            if up < lo:
+                up, lo = lo, up
+            if up == lo:
+                return
+            atr = self.atr or float(bar["atr"])
+            min_width = C.MIN_TP1_ATR * atr
+            if atr > 0 and (up - lo) < min_width:
+                return                      # 太窄，不足 2 个 ATR -> 保持上一根
+            half = C.ATR_MULT * atr
+            self.plan.upper, self.plan.lower = up, lo
+            self.upper_band = (up - half, up + half)
+            self.lower_band = (lo - half, lo + half)
 
     def finish_data_end(self):
         """数据用完还没结束（回测尾部边界）。"""

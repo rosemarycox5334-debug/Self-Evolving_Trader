@@ -94,6 +94,7 @@ class LiveEngine:
         LIVE_EP_DIR.mkdir(parents=True, exist_ok=True)
         LIVE_CARDS_DIR.mkdir(parents=True, exist_ok=True)
         self._load_history()
+        self._load_pending()      # 恢复上次没补完标签的局（重启不丢，B 修复）
 
     # ---------------- 启动 ----------------
     def start(self):
@@ -323,13 +324,26 @@ class LiveEngine:
             df = self.m15
             last_idx = len(df) - 1
             self.queue = collections.deque(j for j in self.queue if j > last_idx)
-            self.ai = AIDecider(card_provider=CARDS.make_provider(),
-                                around_time=int(df["time"].iloc[last_idx]))
-            self.ai.stream_open = self._open_stream      # 一根K线决策开始时开一段
-            self.ai.stream_factory = self._make_sink     # 每次调用模型写入当前段，重试并进来
-            self.ai.stream_end = self._flush_stream
-            self.ai.extra_context = self._orderflow_ctx  # 勾选时注入订单流辅助
-            self.runner = EpisodeRunner(self.ai, self._next_id())
+            self._prepare_ai(df, last_idx)
+        self._set_busy(True, "开局判周期")
+        self.runner.begin(df, last_idx)
+        self._set_busy(False)
+
+    def _prepare_ai(self, df, last_idx: int):
+        """建好 AIDecider + runner（开局 plan 之前）。调用方已持锁或在单线程里。"""
+        self.ai = AIDecider(card_provider=CARDS.make_provider(),
+                            around_time=int(df["time"].iloc[last_idx]))
+        self.ai.stream_open = self._open_stream      # 一根K线决策开始时开一段
+        self.ai.stream_factory = self._make_sink     # 每次调用模型写入当前段，重试并进来
+        self.ai.stream_end = self._flush_stream
+        self.ai.extra_context = self._orderflow_ctx  # 勾选时注入订单流辅助
+        self.runner = EpisodeRunner(self.ai, self._next_id())
+
+    def _new_episode_at(self, df, last_idx: int):
+        """从指定下标开局（历史回放用）：last_idx 是开局 plan 能看到的最后一根已收盘。
+        与 _new_episode 唯一区别是起点可指定，其余（AI/卡/流式/落盘）完全一致。"""
+        with self.lock:
+            self._prepare_ai(df, last_idx)
         self._set_busy(True, "开局判周期")
         self.runner.begin(df, last_idx)
         self._set_busy(False)
@@ -483,30 +497,54 @@ class LiveEngine:
             except Exception:
                 traceback.print_exc()
             self.pending_labels.append(ep.episode_id)
+            self._save_pending()      # 新结束的局立刻记盘，万一重启也不丢（B 修复）
         with self.lock:
             self.history.append(self._summary(d))
             self.history = self.history[-30:]
         self.runner = None
 
     def _check_labels(self):
-        """实盘局要等局末那根 K 线走完才能算三重障碍标签。"""
+        """局结束就算三重障碍标签。compute_labels 已改为用"已有的 K 线"算，
+        不再死等满 MAX_BARS 根未来数据（实盘里那要等很久，重启还会丢）。
+        算出即定、从 pending 移除；成交但数据实在不足(seg 为空)的极少数才保留重试。"""
         with self.lock:
             df = self.m15
+        if df is None:
+            return
         keep = []
         for eid in self.pending_labels:
             p = LIVE_EP_DIR / f"{eid}.json"
             try:
                 d = json.loads(p.read_text(encoding="utf-8"))
-                if len(df) - 1 >= d["start_index"] + C.MAX_BARS:
-                    lab = LAB.compute_labels(d, df)
-                    if lab:
-                        d["labels"] = lab
-                        p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+                lab = LAB.compute_labels(d, df)
+                if lab:
+                    d["labels"] = lab
+                    p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
                 else:
-                    keep.append(eid)
+                    keep.append(eid)      # 成交步之后还没有一根可用 K 线，下个 tick 再试
             except Exception:
                 pass
         self.pending_labels = keep
+        self._save_pending()
+
+    def _pending_file(self) -> Path:
+        return LIVE_EP_DIR / ".pending_labels.json"
+
+    def _save_pending(self):
+        """待补标签的局 ID 落盘，重启能恢复（否则重启后这些局永远补不上标签）。"""
+        try:
+            self._pending_file().write_text(
+                json.dumps(self.pending_labels, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _load_pending(self):
+        try:
+            data = json.loads(self._pending_file().read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                self.pending_labels = [str(x) for x in data]
+        except (OSError, ValueError):
+            pass
 
     def _load_history(self):
         files = sorted(LIVE_EP_DIR.glob("live_*.json"))[-20:]
@@ -544,6 +582,7 @@ class LiveEngine:
                         break
             now = time.time()
             countdown = int(self.forming["time"] + self.tf_sec - now) if self.forming else None
+            pos_v, pend_v, tent = self._view_pos_pend(st)
             ub, lb = (r.upper_band, r.lower_band) if r else (None, None)
             if plan is not None and ub is None and r.skip_left == 0 and self.m15 is not None:
                 half = C.ATR_MULT * float(self.m15["atr"].iloc[-1])   # 区间还没激活：用最新 ATR 预览
@@ -567,21 +606,42 @@ class LiveEngine:
                     "reason": plan.reason, "skip": plan.skip,
                     "upper_band": list(ub) if ub else None,
                     "lower_band": list(lb) if lb else None},
-                "position": _pos(st.position, self.price, st.risk) if st and st.position else None,
-                "pending": dataclasses.asdict(st.pending) if st and st.pending else None,
+                "position": pos_v,
+                "pending": pend_v,
+                "tentative_fill": tent,
                 "last_decision": last_dec,
                 "timeline": steps,
                 "history": self.history[-8:],
             }
+
+    def _view_pos_pend(self, st):
+        """给页面的持仓/挂单视图。挂单被正在走的这根 K 线碰到时，页面立刻显示"已成交"
+        (tentative=True)。只改显示，不动引擎状态：真正的成交、出场、AI 决策仍按收盘 K 线，
+        所以结果和回测一致。AI 还在想或有积压时不提前显示（那一步 AI 可能撤单）。"""
+        if st is None:
+            return None, None, False
+        if st.position:
+            return _pos(st.position, self.price, st.risk), None, False
+        if st.pending is None:
+            return None, None, False
+        if self.forming and not self.queue and not self.ai_busy:
+            from sim.engine import _fill_pending, Position
+            o = st.pending
+            if _fill_pending(o, self.forming):
+                p = Position(o.side, o.entry, o.sl, o.tp1, o.tp2)
+                return _pos(p, self.price, abs(o.entry - o.sl)), None, True
+        return None, dataclasses.asdict(st.pending), False
 
     def bars(self) -> dict:
         with self.lock:
             m = self.m15.tail(400)
             h = self.h1.tail(200)
             pack = lambda df: [{"time": int(t), "open": o, "high": hi, "low": lo, "close": c,
-                                "ema20": None if pd.isna(e) else round(float(e), 3)}
-                               for t, o, hi, lo, c, e in zip(df["time"], df["open"], df["high"],
-                                                             df["low"], df["close"], df["ema20"])]
+                                "ema20": None if pd.isna(e) else round(float(e), 3),
+                                "vol": 0.0 if pd.isna(v) else float(v)}
+                               for t, o, hi, lo, c, e, v in zip(df["time"], df["open"], df["high"],
+                                                                df["low"], df["close"], df["ema20"],
+                                                                df["tick_volume"])]
             return {"m15": pack(m), "h1": pack(h),
                     "forming": self.forming, "forming_h1": self.forming_h1}
 
