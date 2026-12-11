@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=13" />
+  <link rel="stylesheet" href="/static/style.css?v=17" />
   <script src="/static/vendor/lightweight-charts.js"></script>
 </head>
 <body>
@@ -37,7 +37,7 @@
             <span class="sym-name" id="symName">XAUUSDT</span>
             <span class="tf-chip" id="tfChip">15m</span>
           </div>
-          <span class="sym-sub">BINANCE · PERP<span id="hiTf"></span></span>
+          <span class="sym-sub"><span id="marketSource">BINANCE · SPOT</span><span id="hiTf"></span></span>
         </div>
         <div class="price" id="price">—</div>
       </div>
@@ -157,9 +157,36 @@
     </main>
   </div>
 
+  <dialog class="assist-dialog" id="binanceAssistDialog" aria-labelledby="binanceAssistTitle" aria-describedby="binanceAssistDesc">
+    <h2 id="binanceAssistTitle">这项 AI 辅助功能仅支持币安</h2>
+    <p id="binanceAssistDesc">订单流、期权、挂单热力图和成交量分布目前只能从币安获取。要用这些数据辅助 AI 分析，请先切换到币安数据源，再打开所需的开关。</p>
+    <p class="assist-dialog-note">切换数据源会结束当前模拟局。</p>
+    <div class="assist-dialog-actions">
+      <a class="icon-btn assist-register" href="https://share.note.youdao.com/s/lzDejOv" target="_blank" rel="noopener noreferrer" autofocus>点我去注册币安</a>
+      <button type="button" class="icon-btn assist-primary" id="switchToBinance">切换数据源到币安</button>
+    </div>
+  </dialog>
+  <dialog class="assist-dialog" id="feedUnavailableDialog" aria-labelledby="feedUnavailableTitle" aria-describedby="feedUnavailableDesc">
+    <h2 id="feedUnavailableTitle">无法连接行情服务</h2>
+    <p id="feedUnavailableDesc"></p>
+    <p class="assist-dialog-note">切换数据源会结束当前模拟局。云服务器的可用性取决于部署地区和网络。</p>
+    <div class="assist-dialog-actions">
+      <button type="button" class="icon-btn assist-primary" id="fallbackToSpot" autofocus>切换回币安现货数据源</button>
+      <a class="icon-btn assist-register" id="feedCloudGuide" href="https://my.feishu.cn/wiki/FuqnwkPwdiCLhQkPloKc7r1lntg" target="_blank" rel="noopener noreferrer">使用云服务器</a>
+    </div>
+  </dialog>
+  <dialog class="assist-dialog" id="tokenGuideDialog" aria-labelledby="tokenGuideTitle">
+    <h2 id="tokenGuideTitle">获取无限分析 Token 方法</h2>
+    <p>可联系作者本人，QQ：<strong>564020069</strong>，也就是群管理员“远程部署-咨询请付费”</p>
+    <p>付费<strong>49元</strong>后即可获得该项目的无限Token白嫖方法</p>
+    <p>可以无限使用DeepSeek V4.1 flash等模型进行无限次数分析</p>
+    <form method="dialog" class="assist-dialog-actions">
+      <button type="submit" class="icon-btn assist-primary" autofocus>知道了</button>
+    </form>
+  </dialog>
   <div class="toast" id="toast"></div>
 
   <script src="/static/bg.js?v=1"></script>
-  <script src="/static/app.js?v=22"></script>
+  <script src="/static/app.js?v=37"></script>
 </body>
 </html>

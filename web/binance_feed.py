@@ -17,6 +17,10 @@ class FeedError(RuntimeError):
     pass
 
 
+class FeedUnavailable(FeedError):
+    """连接失败、地区限制或上游服务不可用。"""
+
+
 _client = httpx.Client(timeout=15)
 
 
@@ -25,13 +29,19 @@ def _get(path: str, params: dict):
     for attempt in range(3):
         try:
             r = _client.get(BASE + path, params=params)
+        except httpx.RequestError as e:
+            last = type(e).__name__
+        else:
             if r.status_code == 200:
                 return r.json()
             last = f"HTTP {r.status_code}: {r.text[:200]}"
-        except httpx.HTTPError as e:
-            last = f"{type(e).__name__}: {e}"
-        time.sleep(1 + attempt)
-    raise FeedError(last)
+            if r.status_code in (403, 451):
+                raise FeedUnavailable(last)
+            if r.status_code < 500:
+                raise FeedError(last)
+        if attempt < 2:
+            time.sleep(1 + attempt)
+    raise FeedUnavailable(last)
 
 
 def klines(symbol: str, interval: str, limit: int) -> tuple[pd.DataFrame, dict | None]:
@@ -39,6 +49,11 @@ def klines(symbol: str, interval: str, limit: int) -> tuple[pd.DataFrame, dict |
     DataFrame 列：time open high low close tick_volume（time=开盘UTC秒）。"""
     raw = _get("/fapi/v1/klines", {"symbol": symbol, "interval": interval,
                                    "limit": min(limit + 1, 1500)})
+    return decode_klines(raw, limit)
+
+
+def decode_klines(raw: list, limit: int) -> tuple[pd.DataFrame, dict | None]:
+    """币安现货和合约的 K 线行使用相同字段布局。"""
     now_ms = int(time.time() * 1000)
     rows, forming = [], None
     for k in raw:
@@ -48,7 +63,7 @@ def klines(symbol: str, interval: str, limit: int) -> tuple[pd.DataFrame, dict |
             rows.append(bar)
         else:
             forming = bar
-    df = pd.DataFrame(rows, columns=["time", "open", "high", "low", "close", "tick_volume"])
+    df = pd.DataFrame(rows[-limit:], columns=["time", "open", "high", "low", "close", "tick_volume"])
     return df, forming
 
 

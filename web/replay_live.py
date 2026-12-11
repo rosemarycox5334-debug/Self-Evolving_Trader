@@ -112,7 +112,7 @@ class ReplayRunner:
 
             # 2) 建实盘引擎（安全参数：不碰真实存盘）
             eng = LiveEngine(self.symbol, self.interval,
-                             settings_path=None, heat_cache=None)
+                             settings_path=None, heat_cache=None, source="binance")
             eng.orderflow_on = False     # 历史时点没有实时盘口，关掉辅助避免噪音
             eng.heat_ai_on = False
             eng.m15 = m

@@ -1,7 +1,7 @@
 """挂单热力图（订单簿）+ 成交量分布。币安 U 本位永续公开接口，无需 key。
 
 挂单热力图
-  每 DEPTH_SEC 秒取一次 /fapi/v1/depth（每边 1000 档），按价位格子聚合：
+  每 DEPTH_SEC 秒取一次对应市场的订单簿，按价位格子聚合：
   记下每个格子里的买单量、卖单量。按"分钟"存，页面再按当前周期折成列。
   币安不给历史挂单，只能从服务启动那刻开始攒。深度只覆盖现价附近
   （XAUUSDT 约 ±16 点），超出范围的价位没有数据，不画。
@@ -125,7 +125,11 @@ def vp_calc(bars: list[tuple], b0: float, hours: int = VP_HOURS) -> dict | None:
 # ---------------- 数据源 ----------------
 
 class HeatFeed:
-    def __init__(self, cache_path: Path | None = CACHE_FILE):
+    def __init__(self, cache_path: Path | None = CACHE_FILE, *, feed=F):
+        self.feed = feed
+        self.api_prefix = getattr(feed, "API_PREFIX", "/fapi/v1")
+        self.kline_limit = getattr(feed, "KLINE_LIMIT", 1500)
+        self.depth_limit = getattr(feed, "DEPTH_LIMIT", 1000)
         self.lock = threading.RLock()
         self.cache_path = cache_path          # None = 不存盘（测试用）
         self._file_lock = threading.Lock()
@@ -260,7 +264,7 @@ class HeatFeed:
                 with self.lock:
                     sym, gen = self.symbol, self.gen
                 if sym:
-                    d = F._get("/fapi/v1/depth", {"symbol": sym, "limit": 1000})
+                    d = self.feed._get(self.api_prefix + "/depth", {"symbol": sym, "limit": self.depth_limit})
                     self._ingest_depth(d, t0, gen)
                     self.error = ""
                 n += 1
@@ -292,16 +296,19 @@ class HeatFeed:
         got: dict[int, tuple] = {}
         end_ms = None
         while len(got) < want:
-            params = {"symbol": sym, "interval": "1m", "limit": 1500}
+            with self.lock:
+                if gen != self.gen:
+                    return
+            params = {"symbol": sym, "interval": "1m", "limit": self.kline_limit}
             if end_ms is not None:
                 params["endTime"] = end_ms
-            raw = F._get("/fapi/v1/klines", params)
+            raw = self.feed._get(self.api_prefix + "/klines", params)
             if not raw:
                 break
             for k in raw:
                 got[int(k[0]) // 1000] = (float(k[2]), float(k[3]), float(k[5]))
             end_ms = int(raw[0][0]) - 1
-            if len(raw) < 1500:
+            if len(raw) < self.kline_limit:
                 break
         with self.lock:
             if gen != self.gen:
@@ -313,7 +320,7 @@ class HeatFeed:
         with self.lock:
             newest = max(self.k1) if self.k1 else 0
         gap_min = int((time.time() - newest) // 60) + 2
-        raw = F._get("/fapi/v1/klines", {"symbol": sym, "interval": "1m",
+        raw = self.feed._get(self.api_prefix + "/klines", {"symbol": sym, "interval": "1m",
                                          "limit": max(5, min(1000, gap_min))})
         with self.lock:
             if gen != self.gen:

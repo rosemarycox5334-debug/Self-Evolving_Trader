@@ -120,7 +120,7 @@ def _fill_pending(order: Order, bar) -> bool:
         return hi >= order.entry
 
 
-def _exit_hit(pos: Position, bar, bar_time: int):
+def _exit_hit(pos: Position, bar, bar_time: int, *, use_ticks: bool = True):
     """处理持仓在这根 K 线的出场推进，支持半仓 tp1 + tp2。
     返回 (done, exit_price_for_log, outcome)：
       done=True 表示整单已出场；done=False 表示还有半仓在场（已平 tp1）。
@@ -135,7 +135,7 @@ def _exit_hit(pos: Position, bar, bar_time: int):
         hit_sl = (lo <= pos.sl) if pos.side == "buy" else (hi >= pos.sl)
         hit_tp1 = (hi >= pos.tp1) if pos.side == "buy" else (lo <= pos.tp1)
         if hit_sl and hit_tp1:
-            first = _which_first(pos, bar_time, pos.sl, pos.tp1)
+            first = _which_first(pos, bar_time, pos.sl, pos.tp1) if use_ticks else "sl"
             if first == "sl":
                 return True, pos.sl, "止损"
             # tp1 先到：平半仓，继续看剩半仓
@@ -156,7 +156,7 @@ def _exit_hit(pos: Position, bar, bar_time: int):
         # tp2 等于 tp1：剩半仓也在 tp1 出，本根若已到 tp1 直接全平
         return True, pos.tp2, "止盈"
     if hit_sl and hit_tp2:
-        first = _which_first(pos, bar_time, sl, pos.tp2)
+        first = _which_first(pos, bar_time, sl, pos.tp2) if use_ticks else "sl"
         if first == "sl":
             return True, sl, "止损"
         return True, pos.tp2, "止盈"
@@ -227,8 +227,9 @@ class EpisodeRunner:
     df 必须含到 j 为止的全部已收盘 K 线（含 atr/ema20 列），下标单调递增不变。
     """
 
-    def __init__(self, decider: Decider, episode_id: str):
+    def __init__(self, decider: Decider, episode_id: str, *, use_ticks: bool = True):
         self.decider = decider
+        self.use_ticks = use_ticks
         self.episode_id = episode_id
         self.ep: Episode | None = None
         self.done = False
@@ -376,7 +377,7 @@ class EpisodeRunner:
 
         # 先判已有持仓是否出场（持仓本根之前已存在，本根极值可判）
         if st.position is not None:
-            done, exit_px, outcome = _exit_hit(st.position, bar, bar_time)
+            done, exit_px, outcome = _exit_hit(st.position, bar, bar_time, use_ticks=self.use_ticks)
             if done:
                 R = _final_R(st.position, exit_px, st.risk, outcome)
                 self.ep.steps.append(_snap(j, bar, st, BarDecision("auto_exit"),

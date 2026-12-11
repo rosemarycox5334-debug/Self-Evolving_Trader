@@ -78,12 +78,20 @@
   applySubMode();
 
   let barTimes = new Set();
-  let lastM15Len = 0, lastM15T = 0, firstLoad = true, lastBarT = 0;
+  let lastM15Len = 0, lastM15T = 0, firstLoad = true, lastBarT = 0, lastMarket = "";
 
   async function loadBars() {
     let d;
     try { d = await (await fetch("/api/bars", { cache: "no-store" })).json(); } catch { return; }
-    if (d.booting) return;
+    if (d.booting) {
+      if (lastMarket) {
+        [m15c, m15e, h1c, h1e, h1v].forEach(series => series.setData([]));
+        startMarket("");
+      }
+      return;
+    }
+    const market = JSON.stringify(d.market || []);
+    if (market !== lastMarket) startMarket(market);
     const m = d.m15.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close }));
     const lastT = m.length ? m[m.length - 1].time : 0;
     if (m.length !== lastM15Len || lastT !== lastM15T) {
@@ -109,6 +117,20 @@
     }
     lastBarT = Math.max(lastM15T, d.forming ? d.forming.time : 0);
     if (d.forming_h1) h1c.update(d.forming_h1);
+  }
+
+  function startMarket(key) {
+    lastMarket = key;
+    firstLoad = true;
+    lastM15Len = lastM15T = lastH1Len = lastBarT = 0;
+    barTimes.clear();
+    setPriceLines({});
+    setEvents({});
+    curPlan = null;
+    HEAT = null;
+    tlSig = "";
+    pane.querySelectorAll(".seg").forEach(x => x.remove());
+    segs.clear();
   }
 
   /* ---------- 价位线（挂单/持仓）与事件标记 ---------- */
@@ -216,9 +238,9 @@
   let HEAT = null, heatBusy = false, heatSig = "";
   const lerp = (a, b, t) => Math.round(a + (b - a) * t);
 
-  function applyHeatToggle() {
-    $("lgHeat").classList.toggle("off", !showHeat);
-    $("lgVp").classList.toggle("off", !showVP);
+  function applyHeatToggle(binance = true) {
+    $("lgHeat").classList.toggle("off", !binance || !showHeat);
+    $("lgVp").classList.toggle("off", !binance || !showVP);
     heatSig = "";
   }
 
@@ -264,7 +286,7 @@
     try {
       const since = HEAT && HEAT.last ? HEAT.last - 2 * HEAT.colSec : 0;
       const d = await (await fetch(`/api/heat?since=${since}`, { cache: "no-store" })).json();
-      if (d.booting) return;
+      if (d.booting || d.available === false || (S && !isBinanceSource(S.source))) { HEAT = null; return; }
       if (!HEAT || d.key !== HEAT.key) {         // 第一次、换品种、换周期、服务重启：从头来
         HEAT = { key: d.key, cols: new Map(), last: 0, ver: 0, img: null, ref: d.price || 0 };
         if (since !== 0) { heatBusy = false; return loadHeat(); }   // 刚才只要了增量，现在要全量
@@ -344,18 +366,66 @@
 
   /* ---------------- 状态 ---------------- */
   let lastPrice = null, S = null;
+  const isBinanceSource = source => source === "binance_spot" || source === "binance";
+  const marketLabels = { binance_spot: "BINANCE · SPOT", binance: "BINANCE · PERP", mt5: "METATRADER 5", tradingview: "TRADINGVIEW" };
+  let notifiedFeedFailure = "";
+  const feedDialog = $("feedUnavailableDialog");
+  const spotFallback = $("fallbackToSpot");
+  function updateFeedDialog(s) {
+    const name = s.source === "tradingview" ? "TradingView" : s.source === "binance" ? "币安合约" : "";
+    if (!s.connectivity_failed || !name) {
+      notifiedFeedFailure = "";
+      if (feedDialog.open) feedDialog.close();
+      return;
+    }
+    const key = JSON.stringify([s.source, s.symbol, s.interval]);
+    if (key === notifiedFeedFailure || feedDialog.open || $("binanceAssistDialog").open) return;
+    $("feedUnavailableTitle").textContent = `无法连接${name}行情`;
+    $("feedUnavailableDesc").textContent = `当前网络暂时无法获取${name}行情。你可以切回币安现货继续看盘，或查看云服务器部署说明。`;
+    feedDialog.showModal();
+    notifiedFeedFailure = key;
+  }
+  spotFallback.onclick = async () => {
+    spotFallback.disabled = true;
+    try {
+      const r = await postCfg({ source: "binance_spot" });
+      if (r) {
+        feedDialog.close();
+        if ($("tab-settings").classList.contains("active")) await loadSettings(r.config);
+      }
+    } finally { spotFallback.disabled = false; }
+  };
+  $("feedCloudGuide").onclick = () => feedDialog.close();
+
   async function loadState() {
     let s;
     try { s = await (await fetch("/api/state", { cache: "no-store" })).json(); }
     catch { setAi({ err: "服务未连接" }); return; }
-    if (s.booting) { setAi({ err: s.error || "正在连接行情…" }); return; }
+    if (!S || S.source !== s.source) {
+      $("marketSource").textContent = marketLabels[s.source] || "行情";
+      applyHeatToggle(isBinanceSource(s.source));
+    }
     S = s;
+    updateFeedDialog(s);
+    if (!isBinanceSource(s.source) || s.booting) HEAT = null;
+    if (s.booting) {
+      lastPrice = null;
+      $("symName").textContent = s.symbol || "—";
+      $("tfChip").textContent = s.interval || "";
+      $("hiTf").textContent = "";
+      $("price").textContent = "—";
+      $("cdNum").textContent = "—";
+      $("aiPill").title = s.error || "正在连接行情…";
+      setAi({ err: s.error || "正在连接行情…" });
+      return;
+    }
+    $("aiPill").title = "";
     renderTop(s);
     curPlan = s.plan && s.ai.phase !== "skipping" ? s.plan : null;
     setPriceLines(s);
     setEvents(s);
     renderDecision(s); renderPosition(s); renderTimeline(s); renderSummary(s);
-    if (s.error) toast(s.error);
+    if (s.error && !s.connectivity_failed) toast(s.error);
   }
 
   function setAi({ main, sub, cls = "", err }) {
@@ -690,30 +760,69 @@
 
   /* ---------------- 设置页 ---------------- */
   let cfgLoaded = false, CFG = {};
-  async function loadSettings() {
-    try { CFG = await (await fetch("/api/config", { cache: "no-store" })).json(); } catch { return; }
+  async function loadSettings(config) {
+    try { CFG = config || await (await fetch("/api/config", { cache: "no-store" })).json(); } catch { return; }
+    const isBinance = isBinanceSource(CFG.source);
+    const isFutures = CFG.source === "binance";
+    const isMT5 = CFG.source === "mt5";
+    const sourceHint = isFutures ? "币安合约（U 本位永续）公开行情，无需 API Key。"
+      : isBinance ? "默认使用币安官方现货公共行情端点直连，无需 API Key 或代理。"
+      : isMT5 ? "MT5 读取本机已登录的终端；取不到行情时不会回退到币安。"
+      : "TradingView 使用匿名行情，需安装 tvDatafeed。部分品种可能延迟或不可用。";
+    const symbolHint = isBinance ? `输入币安${isFutures ? "合约" : "现货"}代码（如 ${isFutures ? "XRPUSDT" : "XAUTUSDT"}）。`
+      : isMT5 ? "输入 MT5 终端中的完整名称（如 XAUUSDm）。"
+      : "按 交易所:品种 输入，如 OANDA:XAUUSD 或 NASDAQ:AAPL。";
+    const auxDisabled = isBinance ? "" : "disabled";
+    const assistSwitch = (id, name, checked, available, restriction) => available
+      ? `<label class="switch"><input type="checkbox" id="${id}" aria-label="${name}" ${checked ? "checked" : ""}><span class="slider"></span></label>`
+      : `<button type="button" class="switch assist-gate" id="${id}" aria-label="${name}（${restriction}）" aria-haspopup="dialog"><span class="slider" aria-hidden="true"></span></button>`;
     const sa = CFG.sources.map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
-    const sy = CFG.presets.map(x => `<option value="${x}">${x}</option>`).join("")
-      + (CFG.presets.includes(CFG.symbol) ? "" : `<option value="${CFG.symbol}">${CFG.symbol}</option>`);
     const iv = CFG.intervals.map(x => `<option value="${x}">${x}</option>`).join("");
+    const symbolOptions = CFG.presets.map(x => `<option value="${esc(x)}"></option>`).join("");
     $("tab-settings").innerHTML = `
-      <div class="card"><div class="card-h"><span class="card-t">ASSIST · AI 辅助数据</span></div>
+      <div class="card"><div class="card-h"><span class="card-t">ASSIST · AI 辅助数据</span>
+        <span class="muted small">仅币安可用</span></div>
         <div class="set-row"><label>用订单流/期权数据辅助Ai判断</label>
-          <label class="switch"><input type="checkbox" id="setOF" ${CFG.orderflow ? "checked" : ""}><span class="slider"></span></label></div>
-        <div class="set-hint">勾选后，决策时取币安持仓量、主动买卖比、散户多空比、期权墙/IV，拼成一行只有数字的辅助信息发给 AI 参考（不是规则）。取不到的那类自动不发。</div>
+          ${assistSwitch("setOF", "用订单流和期权数据辅助 AI 判断", CFG.orderflow, isBinance, "仅币安可用")}</div>
+        <div class="set-hint">现货和合约模式都可开启。数据来自同品种的币安合约及期权接口，包括持仓量、主动买卖比、多空比和期权墙/IV。现货模式下仅作辅助参考，不改变主图行情；取不到的部分自动跳过。</div>
         <div class="set-row"><label>用挂单热力图/成交量分布图辅助Ai判断</label>
-          <label class="switch"><input type="checkbox" id="setHeatAI" ${CFG.heat_ai ? "checked" : ""}><span class="slider"></span></label></div>
+          ${assistSwitch("setHeatAI", "用挂单热力图和成交量分布辅助 AI 判断", CFG.heat_ai, isBinance, "仅币安可用")}</div>
         <div class="set-hint">勾选后，把挂单热力图和成交量分布变成数字发给 AI：挂单墙（含已持续多久、较前 5 分钟的变化）、现价上下 1 个 ATR 内的买卖挂单量比，以及成交量分布（POC、价值区、现价位置、高/低成交量价位）。和上面的开关各管各的；图上显不显示由下面"图上显示"管。</div></div>
 
       <div class="card"><div class="card-h"><span class="card-t">SOURCE · 数据源</span></div>
-        <div class="set-row"><label>数据源</label><select class="sel w" id="setSource" disabled>${sa}</select></div>
-        <div class="set-hint">目前支持币安 U 本位永续；更多数据源以后再加。</div></div>
+        <div class="set-row"><label for="setSource">数据源</label><select class="sel source-control" id="setSource">${sa}</select></div>
+        <div class="set-hint">${sourceHint}</div>
+        ${isBinance ? `<div class="set-row">
+          <span class="set-label">还没有注册币安账号？</span>
+          <a class="icon-btn source-control source-register" href="https://share.note.youdao.com/s/lzDejOv" target="_blank" rel="noopener noreferrer">注册币安账户</a>
+        </div>` : ""}</div>
 
       <div class="card"><div class="card-h"><span class="card-t">MARKET · 品种与周期</span></div>
-        <div class="set-row"><label>品种</label><select class="sel w" id="setSym">${sy}</select></div>
+        <form class="set-row" id="symbolForm">
+          <label for="setSym">品种</label>
+          <input class="txt" id="setSym" list="symbolOptions" maxlength="${isBinance ? 20 : 64}" autocomplete="off" spellcheck="false" required style="flex:1;min-width:0">
+          <datalist id="symbolOptions">${symbolOptions}</datalist>
+          <button type="submit" class="icon-btn" id="applySymbol">应用</button>
+        </form>
         <div class="set-row"><label>当前周期</label><select class="sel w" id="setTf">${iv}</select></div>
         <div class="set-row"><label>大周期</label><span class="set-val" id="setHigh">${CFG.high_interval}（自动）</span></div>
-        <div class="set-hint">切换品种或周期会结束当前这一局、用新行情重新开局。</div></div>
+        <div class="set-hint">可选常用品种，也可手动${symbolHint}切换市场设置会结束当前模拟局。</div></div>
+
+      <div class="card"><div class="card-h"><span class="card-t">MODEL · 模型</span>
+        <span class="muted small">${CFG.model && CFG.model.is_custom ? "自定义" : "默认网关"}</span></div>
+        <div class="set-row"><label>API URL</label>
+          <input class="txt w" id="setBase" placeholder="https://.../v1" value="${esc(CFG.model ? CFG.model.base : "")}"></div>
+        <div class="set-row"><label>模型名</label>
+          <input class="txt w" id="setModel" placeholder="deepseek/deepseek-v4.1-flash" value="${esc(CFG.model ? CFG.model.model : "")}"></div>
+        <div class="set-row"><label>API Key</label>
+          <input class="txt w" id="setKey" type="password" autocomplete="off"
+                 placeholder="${CFG.model && CFG.model.has_key ? esc(CFG.model.key_mask) + "（留空=不改）" : "填入你的 Key"}"></div>
+        <div class="set-row" style="flex-wrap:wrap;gap:8px">
+          <button type="button" class="icon-btn" id="openTokenGuide" aria-haspopup="dialog">获取无限分析 Token 方法</button>
+          <span class="muted small" id="modelMsg" role="status" style="margin-left:auto"></span>
+          <button class="icon-btn" id="saveModel">
+            <svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg>保存模型</button></div>
+        <div class="set-hint">填你自己的 OpenAI 兼容接口。URL 到 /v1 为止，Key 存在本地、不提交；留空用默认网关。改了下一次调用生效。</div></div>
 
       <div class="card"><div class="card-h"><span class="card-t">RULES · 规则参数</span></div>
         <div class="set-row"><label>TP1 最小盈利</label>
@@ -726,7 +835,7 @@
           <b id="vAtr">${CFG.atr_mult}</b><span>ATR</span>
           <button data-f="atr_mult" data-d="0.25">+</button></div></div>
         <div class="set-hint">支撑/阻力各上下加减这么多 ATR 形成区间带。<span id="hintZonePts" class="pts"></span></div>
-        <div class="set-row"><label>每侧发卡</label>
+        <div class="set-row"><label>每侧发经验卡</label>
           <div class="stepper"><button data-f="cards_per_side" data-d="-5">−</button>
           <b id="vCards">${CFG.cards_per_side}</b><span>张</span>
           <button data-f="cards_per_side" data-d="5">+</button></div></div>
@@ -738,55 +847,82 @@
             <option value="vol">成交量</option><option value="htf">大周期 K 线</option></select></div>
         <div class="set-hint">主图下面那一格。默认成交量；也可以换成大周期（${CFG.high_interval}）K 线看大方向。只改显示，不影响 AI。</div></div>
 
-      <div class="card"><div class="card-h"><span class="card-t">CHART · 图上叠加</span></div>
+      <div class="card"><div class="card-h"><span class="card-t">CHART · 图上叠加</span><span class="muted small">仅币安可用</span></div>
         <div class="set-row"><label>挂单热力图</label>
-          <label class="switch"><input type="checkbox" id="setHeat" ${showHeat ? "checked" : ""}><span class="slider"></span></label></div>
+          <label class="switch"><input type="checkbox" id="setHeat" ${isBinance && showHeat ? "checked" : ""} ${auxDisabled}><span class="slider"></span></label></div>
         <div class="set-hint">画在 K 线下面。青色是买单，红色是卖单，越亮挂单越多。币安不给历史挂单，从服务启动那刻起攒；只覆盖现价附近。</div>
         <div class="set-row"><label>成交量分布</label>
-          <label class="switch"><input type="checkbox" id="setVP" ${showVP ? "checked" : ""}><span class="slider"></span></label></div>
+          <label class="switch"><input type="checkbox" id="setVP" ${isBinance && showVP ? "checked" : ""} ${auxDisabled}><span class="slider"></span></label></div>
         <div class="set-hint">靠右的紫色横条，近 72 小时，按 1 分钟 K 线估算。金色虚线是 POC（成交最多的价位），亮条是 70% 价值区。</div></div>
-
-      <div class="card"><div class="card-h"><span class="card-t">MODEL · 模型</span>
-        <span class="muted small">${CFG.model && CFG.model.is_custom ? "自定义" : "默认网关"}</span></div>
-        <div class="set-row"><label>API URL</label>
-          <input class="txt w" id="setBase" placeholder="https://.../v1" value="${esc(CFG.model ? CFG.model.base : "")}"></div>
-        <div class="set-row"><label>模型名</label>
-          <input class="txt w" id="setModel" placeholder="deepseek/deepseek-v4.1-flash" value="${esc(CFG.model ? CFG.model.model : "")}"></div>
-        <div class="set-row"><label>API Key</label>
-          <input class="txt w" id="setKey" type="password" autocomplete="off"
-                 placeholder="${CFG.model && CFG.model.has_key ? esc(CFG.model.key_mask) + "（留空=不改）" : "填入你的 Key"}"></div>
-        <div class="set-row" style="justify-content:flex-end;gap:8px">
-          <span class="muted small" id="modelMsg"></span>
-          <button class="icon-btn" id="saveModel">
-            <svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg>保存模型</button></div>
-        <div class="set-hint">填你自己的 OpenAI 兼容接口。URL 到 /v1 为止，Key 存在本地、不提交；留空用默认网关。改了下一次调用生效。</div></div>
 
       <details class="blk"><summary>查看最近一次发给 AI 的内容</summary>
         <div style="padding:8px"><button class="icon-btn" id="traceBtn2">
           <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 4v5h-5"/></svg>加载</button>
           <div id="traceBody" class="muted small" style="margin-top:8px">点"加载"查看</div></div>
-      </details>`;
+      </details>
 
-    $("setSym").value = CFG.symbol; $("setTf").value = CFG.interval;
-    const applyMarket = async () => {
-      const r = await postCfg({ symbol: $("setSym").value, interval: $("setTf").value });
-      if (r) { $("setHigh").textContent = r.config.high_interval + "（自动）"; firstLoad = true; lastM15Len = 0; tlSig = ""; pane.querySelectorAll(".seg").forEach(x => x.remove()); segs.clear(); }
+      <div class="card"><div class="card-h"><span class="card-t">飞书通知</span>
+        <span class="muted small" id="feishuStatus">${CFG.feishu_configured ? "已配置" : "未配置"}</span></div>
+        <div class="set-row"><label for="setFeishu">Webhook URL</label>
+          <input class="txt w" id="setFeishu" type="password" autocomplete="off" spellcheck="false"
+                 placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"></div>
+        <div class="set-row" style="justify-content:flex-end;gap:8px">
+          <button class="icon-btn" id="clearFeishu" ${CFG.feishu_configured ? "" : "disabled"}>关闭通知</button>
+          <button class="icon-btn" id="saveFeishu">保存</button>
+          <button type="button" class="icon-btn" id="testFeishu" ${CFG.feishu_configured ? "" : "disabled"}>发送测试</button></div>
+        <div class="set-hint" id="feishuTestResult" role="status" hidden></div>
+        <div class="set-hint">测试使用已保存的 Webhook URL。实时模拟新增或更新挂单时发送纯文本信号，不发图片。只需要飞书自定义机器人的 Webhook URL；不支持签名校验。</div></div>`;
+
+    $("setSource").value = CFG.source; $("setSym").value = CFG.symbol; $("setTf").value = CFG.interval;
+    const applyMarket = async (body) => {
+      const controls = [$("setSource"), $("setSym"), $("applySymbol"), $("setTf")];
+      controls.forEach(el => { el.disabled = true; });
+      const r = await postCfg(body);
+      await loadSettings(r ? r.config : CFG);
     };
-    $("setSym").onchange = applyMarket; $("setTf").onchange = applyMarket;
+    $("setSource").onchange = () => applyMarket({ source: $("setSource").value });
+    $("symbolForm").onsubmit = (e) => {
+      e.preventDefault();
+      if ($("applySymbol").disabled) return;
+      const input = $("setSym");
+      let symbol = input.value.trim();
+      if (!symbol) { toast("请输入品种代码"); input.focus(); return; }
+      if (!isMT5) symbol = symbol.toUpperCase();
+      input.value = symbol;
+      if (symbol !== CFG.symbol) return applyMarket({ symbol });
+    };
+    $("setTf").onchange = () => applyMarket({ interval: $("setTf").value });
     $("tab-settings").querySelectorAll(".stepper button").forEach(b => b.onclick = async () => {
       const f = b.dataset.f, d = parseFloat(b.dataset.d);
       const cur = Number(CFG[f]) + d;
       const r = await postCfg({ [f]: cur });
       if (r) { CFG = r.config; const el = { min_tp1_atr: "vMinTp1", atr_mult: "vAtr", cards_per_side: "vCards" }[f]; if (el) $(el).textContent = CFG[f]; }
     });
-    $("setOF").onchange = async () => {
-      const r = await postCfg({ orderflow: $("setOF").checked });
-      if (r) CFG = r.config;
-    };
-    $("setHeatAI").onchange = async () => {
-      const r = await postCfg({ heat_ai: $("setHeatAI").checked });
-      if (r) CFG = r.config;
-    };
+    for (const [id, key, available, target, label, message] of [
+      ["setOF", "orderflow", isBinance, "binance_spot", "币安现货", "此辅助使用币安合约和期权接口，在币安现货与合约模式下均可开启。"],
+      ["setHeatAI", "heat_ai", isBinance, "binance_spot", "币安现货", "挂单热力图和成交量分布需要币安订单簿与成交量数据。"],
+    ]) {
+      const control = $(id);
+      if (available) {
+        control.onchange = async () => {
+          const r = await postCfg({ [key]: control.checked });
+          if (r) CFG = r.config;
+        };
+      } else {
+        control.onclick = () => {
+          const dialog = $("binanceAssistDialog");
+          $("binanceAssistTitle").textContent = "这项 AI 辅助功能仅支持币安";
+          $("binanceAssistDesc").textContent = `${message} 请先切换数据源，再打开对应开关。`;
+          const btn = $("switchToBinance");
+          btn.textContent = `切换数据源到${label}`;
+          btn.onclick = () => {
+            dialog.close();
+            return applyMarket({ source: target });
+          };
+          if (!dialog.open) dialog.showModal();
+        };
+      }
+    }
     $("setSub").value = subMode;
     $("setSub").onchange = () => {
       subMode = $("setSub").value === "htf" ? "htf" : "vol";
@@ -798,6 +934,7 @@
     $("setVP").onchange = () => {
       showVP = $("setVP").checked; localStorage.setItem("showVP", showVP ? "1" : "0"); applyHeatToggle();
     };
+    $("openTokenGuide").onclick = () => $("tokenGuideDialog").showModal();
     $("saveModel").onclick = async () => {
       const msg = $("modelMsg"); msg.textContent = "保存中…";
       const r = await postCfg({ model: {
@@ -812,6 +949,48 @@
         msg.textContent = "已保存";
         setTimeout(() => { msg.textContent = ""; }, 2500);
       } else { msg.textContent = ""; }
+    };
+    const updateFeishu = async (url) => {
+      const save = $("saveFeishu"), clear = $("clearFeishu"), test = $("testFeishu");
+      save.disabled = clear.disabled = test.disabled = true;
+      $("feishuTestResult").hidden = true;
+      const r = await postCfg({ feishu_webhook_url: url });
+      if (r) {
+        CFG = r.config;
+        $("setFeishu").value = "";
+        $("feishuStatus").textContent = CFG.feishu_configured ? "已配置" : "未配置";
+      }
+      save.disabled = false;
+      clear.disabled = test.disabled = !CFG.feishu_configured;
+    };
+    $("saveFeishu").onclick = () => {
+      const url = $("setFeishu").value.trim();
+      if (!url) { toast("请填写飞书 Webhook URL"); return; }
+      updateFeishu(url);
+    };
+    $("clearFeishu").onclick = () => updateFeishu("");
+    $("testFeishu").onclick = async () => {
+      const test = $("testFeishu"), save = $("saveFeishu"), clear = $("clearFeishu");
+      const status = $("feishuTestResult");
+      status.hidden = false;
+      if ($("setFeishu").value.trim()) {
+        status.textContent = "请先保存新填入的 Webhook URL，再发送测试。";
+        return;
+      }
+      test.disabled = save.disabled = clear.disabled = true;
+      status.textContent = "正在发送测试消息…";
+      try {
+        const response = await fetch("/api/feishu/test", {
+          method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+        });
+        const result = await response.json();
+        status.textContent = result.ok ? "测试消息已发送，请查看飞书群。" : (result.error || "发送测试失败");
+      } catch {
+        status.textContent = "发送测试失败，请检查服务连接。";
+      } finally {
+        save.disabled = false;
+        clear.disabled = test.disabled = !CFG.feishu_configured;
+      }
     };
     $("traceBtn2").onclick = loadTrace;
     cfgLoaded = true;

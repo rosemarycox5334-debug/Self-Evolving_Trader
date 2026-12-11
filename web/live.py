@@ -9,11 +9,14 @@ from __future__ import annotations
 import collections
 import dataclasses
 import json
+import logging
+import re
 import os
 import threading
 import time
 import traceback
 from pathlib import Path
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import pandas as pd
 
@@ -24,7 +27,10 @@ from sim.engine import EpisodeRunner
 from sim.ai_decider import AIDecider
 from sim.runner import _chart_data
 from . import binance_feed as F
+from . import binance_spot as SPOT
 from . import heat as HEAT
+from . import mt5_feed as MT5
+from . import tradingview_feed as TV
 
 ROOT = C.ROOT
 LIVE_EP_DIR = ROOT / "episodes_live"
@@ -38,6 +44,45 @@ MAX_CATCHUP = 8          # 暂停后恢复时，积压超过这么多根就放�
 SETTINGS_FILE = Path(__file__).resolve().parent / ".live_settings.json"   # 设置页的值存盘（已 gitignore）
 
 
+_FEISHU_URL = re.compile(r"https://open\.feishu\.cn/open-apis/bot/v2/hook/[A-Za-z0-9_-]{1,128}")
+_LOG = logging.getLogger(__name__)
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _send_feishu_order(url: str, symbol: str, interval: str, order, reason: str):
+    side = "做多" if order.side == "buy" else "做空"
+    kind = "突破单" if order.kind == "stop" else "限价单"
+    text = (f"【模拟挂单信号】{symbol} · {interval} · {side}{kind}\n"
+            f"入场：{order.entry} | 止损：{order.sl}\n"
+            f"止盈 1：{order.tp1} | 止盈 2：{order.tp2}")
+    if reason:
+        text += f"\n理由：{reason[:1000]}"
+    _send_feishu_text(url, text)
+
+
+def _send_feishu_text(url: str, text: str) -> dict:
+    if not url or not _FEISHU_URL.fullmatch(url):
+        return {"ok": False, "error": "请先保存飞书 Webhook URL"}
+    try:
+        payload = {"msg_type": "text", "content": {"text": text}}
+        req = Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                      headers={"Content-Type": "application/json; charset=utf-8"}, method="POST")
+        with build_opener(_NoRedirect()).open(req, timeout=5) as resp:
+            result = json.load(resp)
+        if not isinstance(result, dict) or result.get("code", result.get("StatusCode")) != 0:
+            _LOG.warning("飞书机器人拒绝了通知，请检查机器人安全设置")
+            return {"ok": False, "error": "飞书拒绝了消息，请检查机器人关键词、签名或 IP 白名单设置"}
+        return {"ok": True}
+    except Exception as exc:
+        # 异常和响应正文可能包含 webhook，日志只记录错误类型。
+        _LOG.warning("飞书通知发送失败：%s", type(exc).__name__)
+        return {"ok": False, "error": "未能发送到飞书，请检查网络和 Webhook URL"}
+
+
 def load_settings(path: Path | None = SETTINGS_FILE) -> dict:
     try:
         d = json.loads(path.read_text(encoding="utf-8")) if path else {}
@@ -46,22 +91,53 @@ def load_settings(path: Path | None = SETTINGS_FILE) -> dict:
         return {}
 
 
-def saved_market(path: Path | None = SETTINGS_FILE) -> tuple[str, str]:
+DEFAULT_SOURCE = "binance_spot"
+SOURCES = [(DEFAULT_SOURCE, "币安现货"), ("binance", "币安合约"), ("mt5", "MetaTrader 5 (MT5)"),
+           ("tradingview", "TradingView")]
+_SOURCE_NAMES = dict(SOURCES)
+_FEEDS = {DEFAULT_SOURCE: SPOT, "binance": F, "mt5": MT5, "tradingview": TV}
+_BINANCE_SOURCES = {DEFAULT_SOURCE, "binance"}
+
+
+def _normalize_symbol(symbol: str, source: str) -> str | None:
+    symbol = symbol.strip()
+    if source == "tradingview":
+        return TV.normalize_symbol(symbol)
+    if source in _BINANCE_SOURCES:
+        symbol = symbol.upper()
+        pattern = r"[A-Z0-9]{3,20}"
+    else:
+        pattern = r"[A-Za-z0-9_.#&+/-]{1,64}"
+    return symbol if re.fullmatch(pattern, symbol) else None
+
+
+def _presets(source: str) -> list[str]:
+    return getattr(_FEEDS[source], "PRESETS", C.PRESET_SYMBOLS)
+
+
+def saved_market(path: Path | None = SETTINGS_FILE) -> tuple[str, str, str]:
     """上次用的品种和周期；没有或不合法就用默认。"""
     s = load_settings(path)
-    sym, iv = str(s.get("symbol", "XAUUSDT")).upper().strip(), s.get("interval", "15m")
-    if not (3 <= len(sym) <= 20 and sym.isalnum()):
-        sym = "XAUUSDT"
-    if iv not in C.TF_PAIR:
+    source = s.get("source")
+    has_source = isinstance(source, str) and source in _FEEDS
+    source = source if has_source else DEFAULT_SOURCE
+    stored_symbol = s.get("symbol") if has_source else None
+    sym = _normalize_symbol(stored_symbol, source) if isinstance(stored_symbol, str) else None
+    sym = sym or _presets(source)[0]
+    iv = s.get("interval", "15m")
+    if not isinstance(iv, str) or iv not in C.TF_PAIR:
         iv = "15m"
-    return sym, iv
+    return sym, iv, source
 
 
 class LiveEngine:
-    def __init__(self, symbol: str = "XAUUSDT", interval: str = "15m",
-                 settings_path: Path | None = SETTINGS_FILE, heat_cache: Path | None = HEAT.CACHE_FILE):
+    def __init__(self, symbol: str | None = None, interval: str = "15m",
+                 settings_path: Path | None = SETTINGS_FILE, heat_cache: Path | None = HEAT.CACHE_FILE,
+                 *, source: str = DEFAULT_SOURCE):
         self.settings_path = settings_path       # None = 不存盘（测试用）
-        self.symbol = symbol
+        self.symbol = symbol if symbol is not None else _presets(source)[0]
+        self.source = source
+        self._market_lock = threading.Lock()  # 切源与 AI 推进互斥；不会在持锁时等待行情
         self.interval = interval
         self.high_interval = C.set_timeframe(interval)
         self.tf_sec = C.TF_SECONDS[interval]
@@ -78,10 +154,14 @@ class LiveEngine:
         self.ai_busy = False
         self.ai_task = ""
         self.error = ""
+        self.connectivity_failed = False
         self.orderflow_on = False               # 勾选：用订单流/期权数据辅助判断
         self.heat_ai_on = False                 # 勾选：把挂单热力图/成交量分布的数字发给 AI
+        self.feishu_webhook_url = ""
         self._restore_settings()                # 读回上次设置页存的值（没有就用默认）
-        self.heat = HEAT.HeatFeed(cache_path=heat_cache)   # 挂单热力图 + 成交量分布的数据源
+        spot_cache = heat_cache.with_name(".heat_spot_cache.jsonl") if heat_cache else None
+        self._heat_feeds = {"binance": HEAT.HeatFeed(cache_path=heat_cache),
+                            DEFAULT_SOURCE: HEAT.HeatFeed(cache_path=spot_cache, feed=SPOT)}
         self.history: list[dict] = []          # 已结束的实盘局（新的在后）
         self.pending_labels: list[str] = []
         self.started = False
@@ -91,6 +171,7 @@ class LiveEngine:
         self.stream_cur = {"id": 0, "reasoning": "", "content": "", "t": 0, "phase": "", "done": True}
         self.stream_log: list[dict] = []       # 过去几段，新的在后
         self.switch_req: dict | None = None     # 待处理的切换请求
+        self._poll_wakeup = threading.Event()
         LIVE_EP_DIR.mkdir(parents=True, exist_ok=True)
         LIVE_CARDS_DIR.mkdir(parents=True, exist_ok=True)
         self._load_history()
@@ -102,26 +183,34 @@ class LiveEngine:
             return
         self.started = True
         D.H1_PROVIDER = self._h1_provider       # AI 提示词/经验卡/回放图都改用实时 H1
-        self._bootstrap()
-        self.heat.start(self.symbol, self.price)
         threading.Thread(target=self._poll_loop, name="live-poll", daemon=True).start()
         threading.Thread(target=self._worker_loop, name="live-ai", daemon=True).start()
 
+    @property
+    def _feed(self):
+        return _FEEDS[self.source]
+
+    @property
+    def heat(self):
+        return self._heat_feeds.get(self.source)
+
     def _bootstrap(self):
-        while True:
-            try:
-                m, fm = F.klines(self.symbol, self.interval, BOOT_M15)
-                h, fh = F.klines(self.symbol, self.high_interval, BOOT_H1)
-                with self.lock:
-                    self.m15 = F.add_indicators(m, self.interval)
-                    self.h1 = F.add_indicators(h, self.high_interval)
-                    self.forming, self.forming_h1 = fm, fh
-                    self.price = fm["close"] if fm else float(self.m15["close"].iloc[-1])
-                    self.error = ""
-                return
-            except Exception as e:
-                self.error = f"行情连接失败：{e}"
-                time.sleep(5)
+        m, fm = self._feed.klines(self.symbol, self.interval, BOOT_M15)
+        h, fh = self._feed.klines(self.symbol, self.high_interval, BOOT_H1)
+        if len(m) < C.WARMUP_BARS or h.empty:
+            raise RuntimeError(f"{self.symbol} 历史行情不足，等待至少 {C.WARMUP_BARS} 根主周期 K 线")
+        m, h = F.add_indicators(m, self.interval), F.add_indicators(h, self.high_interval)
+        price = fm["close"] if fm else float(m["close"].iloc[-1])
+        if self.heat is not None:
+            self.heat.start(self.symbol, price)
+            if self.heat.symbol != self.symbol:
+                self.heat.set_symbol(self.symbol, price)
+        with self.lock:
+            self.m15, self.h1 = m, h
+            self.forming, self.forming_h1 = fm, fh
+            self.price = price
+            self.error = ""
+            self.connectivity_failed = False
 
     def _h1_provider(self, m15_close_time: int, n: int | None):
         h = self.h1
@@ -182,10 +271,16 @@ class LiveEngine:
 
     def _orderflow_ctx(self, phase: str) -> str:
         """订单流/期权 与 挂单热力图/成交量分布，各有一个开关；取不到的部分跳过，都关就返回空串。"""
+        if self.heat is None:
+            return ""
         parts = []
-        if self.orderflow_on:
+        if self.orderflow_on and self.source in _BINANCE_SOURCES:
             try:
-                parts.append(OF.snapshot(self.symbol, self.interval))
+                flow = OF.snapshot(self.symbol, self.interval)
+                if flow:
+                    if self.source == DEFAULT_SOURCE:
+                        flow = f"币安合约／期权参考（{self.symbol}，非现货订单流）：{flow}"
+                    parts.append(flow)
             except Exception:
                 pass
         if self.heat_ai_on:
@@ -235,74 +330,99 @@ class LiveEngine:
     # ---------------- 行情轮询 ----------------
     def _poll_loop(self):
         h1_tick = 0
-        step = self.tf_sec
         while True:
+            self._poll_wakeup.clear()
             try:
                 self._apply_switch()
-                m, fm = F.klines(self.symbol, self.interval, 8)
+                if self.m15 is None:
+                    self._bootstrap()
+                    h1_tick = 2 if self.source == "tradingview" else 20
+                    continue
+                m, fm = self._feed.klines(self.symbol, self.interval, 8)
                 new_idx = []
                 with self.lock:
                     last_t = int(self.m15["time"].iloc[-1])
                     fresh = m[m["time"] > last_t]
                     if len(fresh):
-                        if int(fresh["time"].iloc[0]) - last_t > step:   # 断档太久：补抓
-                            m, fm = F.klines(self.symbol, self.interval, 200)
+                        if int(fresh["time"].iloc[0]) - last_t > self.tf_sec:   # 断档太久：补抓
+                            m, fm = self._feed.klines(self.symbol, self.interval, 200)
                             fresh = m[m["time"] > last_t]
                         start = len(self.m15)
                         base = self.m15[["time", "open", "high", "low", "close", "tick_volume"]]
                         self.m15 = F.add_indicators(pd.concat([base, fresh], ignore_index=True), self.interval)
                         new_idx = list(range(start, len(self.m15)))
                     self.forming = fm
-                    if fm:
-                        self.price = fm["close"]
-                    self.error = ""
+                    self.price = fm["close"] if fm else float(self.m15["close"].iloc[-1])
                 if new_idx or h1_tick <= 0:
-                    h, fh = F.klines(self.symbol, self.high_interval, BOOT_H1)
+                    h, fh = self._feed.klines(self.symbol, self.high_interval, BOOT_H1)
                     with self.lock:
                         self.h1 = F.add_indicators(h, self.high_interval)
                         self.forming_h1 = fh
-                    h1_tick = 20
+                    h1_tick = 2 if self.source == "tradingview" else 20
                 h1_tick -= 1
                 if new_idx:
                     with self.lock:
                         self.queue.extend(new_idx)
                     self._check_labels()
+                with self.lock:
+                    self.error = ""
+                    self.connectivity_failed = False
             except Exception as e:
-                self.error = f"行情轮询出错：{e}"
-            time.sleep(POLL_SEC)
+                name = _SOURCE_NAMES[self.source]
+                with self.lock:
+                    self.error = f"{name}行情获取失败：{e}"
+                    self.connectivity_failed = (
+                        (self.source == "binance" and isinstance(e, F.FeedUnavailable))
+                        or (self.source == "tradingview" and isinstance(e, TV.FeedUnavailable))
+                    )
+            delay = 15 if self.source == "tradingview" else (5 if self.m15 is None else POLL_SEC)
+            self._poll_wakeup.wait(delay)
 
     # ---------------- AI 决策线程 ----------------
     def _worker_loop(self):
         while True:
             try:
-                if self.paused:
-                    time.sleep(1)
-                    continue
-                if self.runner is None or self.runner.done:
-                    if self.runner is not None and self.runner.done:
-                        self._finalize(self.runner)
-                    self._new_episode()
-                    continue
-                with self.lock:
-                    if len(self.queue) > MAX_CATCHUP:      # 暂停太久：放弃当前局
-                        self._abandon("暂停后积压太多，放弃本局")
-                        continue
-                    j = self.queue[0] if self.queue else None
-                    df = self.m15
-                if j is None:
-                    time.sleep(0.5)
-                    continue
-                self._set_busy(True, self._task_name())
-                self.runner.feed(df, j)
-                with self.lock:
-                    if self.queue and self.queue[0] == j:
-                        self.queue.popleft()
-                self._set_busy(False)
+                with self._market_lock:
+                    delay = self._worker_step()
+                if delay:
+                    time.sleep(delay)
             except Exception as e:
                 self._set_busy(False)
                 self.error = f"AI 调用出错，20 秒后重试：{e}"
                 traceback.print_exc()
                 time.sleep(20)
+
+    def _worker_step(self):
+        if self.paused or self.m15 is None or self.switch_req:
+            return 1
+        if self.runner is None or self.runner.done:
+            if self.runner is not None and self.runner.done:
+                self._finalize(self.runner)
+            self._new_episode()
+            return 0
+        with self.lock:
+            if len(self.queue) > MAX_CATCHUP:      # 暂停太久：放弃当前局
+                self._abandon("暂停后积压太多，放弃本局")
+                return 0
+            j = self.queue[0] if self.queue else None
+            df = self.m15
+        if j is None:
+            return 0.5
+        self._set_busy(True, self._task_name())
+        previous_order = self.runner.state.pending
+        self.runner.feed(df, j)
+        with self.lock:
+            if self.queue and self.queue[0] == j:
+                self.queue.popleft()
+        self._set_busy(False)
+        url = self.feishu_webhook_url
+        order = self.runner.state.pending
+        if url and order is not None and order is not previous_order and order != previous_order:
+            decision = self.runner.ep.steps[-1]["decision"]
+            threading.Thread(target=_send_feishu_order, name="feishu-notify", daemon=True,
+                             args=(url, self.symbol, self.interval, order,
+                                   decision.get("reason") or "")).start()
+        return 0
 
     def _task_name(self) -> str:
         ph = self.runner.phase if self.runner else "planning"
@@ -337,7 +457,7 @@ class LiveEngine:
         self.ai.stream_factory = self._make_sink     # 每次调用模型写入当前段，重试并进来
         self.ai.stream_end = self._flush_stream
         self.ai.extra_context = self._orderflow_ctx  # 勾选时注入订单流辅助
-        self.runner = EpisodeRunner(self.ai, self._next_id())
+        self.runner = EpisodeRunner(self.ai, self._next_id(), use_ticks=self.source == "binance")
 
     def _new_episode_at(self, df, last_idx: int):
         """从指定下标开局（历史回放用）：last_idx 是开局 plan 能看到的最后一根已收盘。
@@ -363,6 +483,9 @@ class LiveEngine:
             return
         self.orderflow_on = bool(s.get("orderflow", False))
         self.heat_ai_on = bool(s.get("heat_ai", False))
+        url = s.get("feishu_webhook_url")
+        if isinstance(url, str) and _FEISHU_URL.fullmatch(url):
+            self.feishu_webhook_url = url
         try:
             if "atr_mult" in s:
                 C.ATR_MULT = max(0.1, min(3.0, float(s["atr_mult"])))
@@ -373,35 +496,49 @@ class LiveEngine:
         except (TypeError, ValueError):
             pass
 
-    def _save_settings(self):
+    def _save_settings(self) -> bool:
         if not self.settings_path:
-            return
-        data = {"symbol": self.symbol, "interval": self.interval,
+            return True
+        data = {"symbol": self.symbol, "interval": self.interval, "source": self.source,
                 "orderflow": self.orderflow_on, "heat_ai": self.heat_ai_on,
                 "atr_mult": C.ATR_MULT, "min_tp1_atr": C.MIN_TP1_ATR,
-                "cards_per_side": C.CARDS_PER_SIDE}
+                "cards_per_side": C.CARDS_PER_SIDE, "feishu_webhook_url": self.feishu_webhook_url}
         try:
             tmp = self.settings_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp, self.settings_path)
+            return True
         except OSError as e:
             self.error = f"设置没能存盘：{e}"
+            return False
 
     # ---------------- 切换品种 / 周期 ----------------
     def get_config(self) -> dict:
+        with self.lock:
+            market = self.switch_req or {"source": self.source, "symbol": self.symbol, "interval": self.interval}
+        source, interval = market["source"], market["interval"]
         return {
-            "symbol": self.symbol, "interval": self.interval, "high_interval": self.high_interval,
-            "presets": C.PRESET_SYMBOLS, "intervals": list(C.TF_PAIR.keys()),
-            "source": "binance", "sources": [["binance", "币安 U 本位永续"]],
+            **market, "high_interval": C.TF_PAIR[interval],
+            "presets": _presets(source), "intervals": list(C.TF_PAIR.keys()),
+            "sources": SOURCES,
             "atr_mult": C.ATR_MULT, "min_tp1_atr": C.MIN_TP1_ATR,
             "cards_per_side": C.CARDS_PER_SIDE, "min_tp1_retry": C.MAX_TP1_RETRY,
             "orderflow": self.orderflow_on,
             "heat_ai": self.heat_ai_on,
+            "feishu_configured": bool(self.feishu_webhook_url),
             "model": LLM.model_config(),
         }
 
+    def test_feishu(self) -> dict:
+        with self.lock:
+            url = self.feishu_webhook_url
+        return _send_feishu_text(url, "【飞书通知测试】Self-Evolving Trader 测试消息。此消息不是交易信号。")
+
     def set_config(self, body: dict) -> dict:
         changed = []
+        url = body.get("feishu_webhook_url", "")
+        if not isinstance(url, str) or (url.strip() and not _FEISHU_URL.fullmatch(url.strip())):
+            return {"ok": False, "error": "请填写飞书自定义机器人的 HTTPS Webhook URL"}
         try:
             if "atr_mult" in body:
                 C.ATR_MULT = max(0.1, min(3.0, float(body["atr_mult"]))); changed.append("区间ATR")
@@ -421,52 +558,81 @@ class LiveEngine:
             LLM.set_overrides(base=m.get("base"), model=m.get("model"), key=m.get("key"))
             changed.append("模型")
         # 品种/周期切换走 request_switch（会作废当前局重开）
-        if body.get("symbol") or body.get("interval"):
-            r = self.request_switch(body.get("symbol"), body.get("interval"))
+        if any(k in body for k in ("symbol", "interval", "source")):
+            r = self.request_switch(body.get("symbol"), body.get("interval"), body.get("source"))
             if not r.get("ok"):
                 return r
-            changed.append("品种/周期")
-        if changed:
-            self._save_settings()
+            changed.append("行情设置")
+        with self.lock:
+            previous_url = self.feishu_webhook_url
+            if "feishu_webhook_url" in body:
+                self.feishu_webhook_url = url.strip()
+                changed.append("飞书通知")
+            if changed and not self._save_settings():
+                self.feishu_webhook_url = previous_url
+                return {"ok": False, "error": "设置未能存盘"}
         return {"ok": True, "changed": changed, "config": self.get_config()}
 
-    def request_switch(self, symbol: str | None, interval: str | None) -> dict:
-        sym = (symbol or self.symbol).upper().strip()
-        iv = interval or self.interval
-        if iv not in C.TF_PAIR:
-            return {"ok": False, "error": f"不支持的周期：{iv}"}
-        try:
-            F.price(sym)                       # 核对币安有这个合约
-        except Exception:
-            return {"ok": False, "error": f"币安没有合约 {sym}"}
+    def request_switch(self, symbol: str | None, interval: str | None, source: str | None = None) -> dict:
         with self.lock:
-            self.switch_req = {"symbol": sym, "interval": iv}
-        return {"ok": True, "symbol": sym, "interval": iv}
+            current = self.switch_req or {"source": self.source, "symbol": self.symbol, "interval": self.interval}
+        target = current["source"] if source is None else source
+        if not isinstance(target, str) or target not in _FEEDS:
+            return {"ok": False, "error": "不支持的数据源"}
+        iv = current["interval"] if interval is None else interval
+        if not isinstance(iv, str) or iv not in C.TF_PAIR:
+            return {"ok": False, "error": "不支持的周期"}
+        if symbol is None:
+            symbol = current["symbol"] if target == current["source"] else _presets(target)[0]
+        if not isinstance(symbol, str):
+            return {"ok": False, "error": "无效的品种"}
+        sym = _normalize_symbol(symbol, target)
+        if sym is None:
+            error = "请填写交易所:品种，例如 OANDA:XAUUSD" if target == "tradingview" else "无效的品种"
+            return {"ok": False, "error": error}
+        # MT5 与 TradingView 在行情线程连接；离线时仍能保存并切回。
+        if target in _BINANCE_SOURCES and sym not in _presets(target) and (target, sym) != (self.source, self.symbol):
+            try:
+                _FEEDS[target].price(sym)
+            except F.FeedUnavailable:
+                if target != "binance":
+                    return {"ok": False, "error": f"{_SOURCE_NAMES[target]}行情暂时不可用"}
+                # 合约网络不通仍允许切换，交给行情线程报告连通性故障。
+            except Exception:
+                return {"ok": False, "error": f"{_SOURCE_NAMES[target]}行情不可用或未找到品种：{sym}"}
+        with self.lock:
+            self.switch_req = {"source": target, "symbol": sym, "interval": iv}
+            self._poll_wakeup.set()
+        return {"ok": True, "pending": True}
 
     def _apply_switch(self):
-        with self.lock:
-            req = self.switch_req
-            self.switch_req = None
-        if not req:
+        if self.switch_req is None or not self._market_lock.acquire(blocking=False):
             return
-        if req["symbol"] == self.symbol and req["interval"] == self.interval:
-            return
-        self._abandon(f"切换到 {req['symbol']} {req['interval']}")
-        old_symbol = self.symbol
-        self.symbol = req["symbol"]
-        self.interval = req["interval"]
-        self.high_interval = C.set_timeframe(req["interval"])
-        self.tf_sec = C.TF_SECONDS[req["interval"]]
-        self.stream_log = []
-        with self.stream_cond:
-            self.stream_seq += 1
-            self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "", "t": 0,
-                               "phase": "", "done": True}
-            self.stream_cond.notify_all()
-        self._bootstrap()
-        if self.symbol != old_symbol:          # 只换周期时，挂单和成交量数据不受影响
-            self.heat.set_symbol(self.symbol, self.price)
-        self._save_settings()                  # 品种/周期真正切过去了，才存盘
+        try:
+            with self.lock:
+                req = self.switch_req
+                self.switch_req = None
+                if not req or (req["source"], req["symbol"], req["interval"]) == (self.source, self.symbol, self.interval):
+                    return
+                self._abandon(f"切换到 {req['source']} {req['symbol']} {req['interval']}")
+                old_heat = self.heat
+                self.source, self.symbol, self.interval = req["source"], req["symbol"], req["interval"]
+                self.high_interval = C.set_timeframe(self.interval)
+                self.tf_sec = C.TF_SECONDS[self.interval]
+                self.m15 = self.h1 = self.forming = self.forming_h1 = self.price = None
+                self.ai = None
+                self.stream_log = []
+                self.error = "正在连接新行情…"
+                self.connectivity_failed = False
+                self.stream_seq += 1
+                self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "", "t": 0,
+                                   "phase": "", "done": True}
+                self.stream_cond.notify_all()
+                self._save_settings()
+            if old_heat is not None and old_heat.symbol:
+                old_heat.set_symbol("", 0)  # 暂停旧市场的订单簿和成交量采集
+        finally:
+            self._market_lock.release()
 
     # ---------------- 一局结束 ----------------
     def _finalize(self, r: EpisodeRunner):
@@ -479,7 +645,7 @@ class LiveEngine:
         d["symbol"] = self.symbol
         d["meta"] = {"model": "deepseek", "calls": self.ai.usage["calls"] if self.ai else 0,
                      "prompt_tokens": self.ai.usage["prompt"] if self.ai else 0,
-                     "source": "binance_live", "symbol": self.symbol}
+                     "source": f"{self.source}_live", "symbol": self.symbol, "interval": self.interval}
         try:
             d["meta"]["chart"] = _chart_data(df, ep)
         except Exception:
@@ -516,6 +682,11 @@ class LiveEngine:
             p = LIVE_EP_DIR / f"{eid}.json"
             try:
                 d = json.loads(p.read_text(encoding="utf-8"))
+                meta = d.get("meta", {})
+                if (meta.get("source"), d.get("symbol"), meta.get("interval", "15m")) != (
+                        f"{self.source}_live", self.symbol, self.interval):
+                    keep.append(eid)
+                    continue
                 lab = LAB.compute_labels(d, df)
                 if lab:
                     d["labels"] = lab
@@ -556,7 +727,9 @@ class LiveEngine:
 
     @staticmethod
     def _summary(d: dict) -> dict:
+        meta = d.get("meta", {})
         return {"episode_id": d["episode_id"], "cycle": d.get("cycle"),
+                "market": (meta.get("source"), d.get("symbol"), meta.get("interval", "15m")),
                 "outcome": d.get("outcome"), "R": d.get("result_R"),
                 "upper": d.get("upper"), "lower": d.get("lower"),
                 "steps": [_compact(s, d["episode_id"]) for s in d.get("steps", [])]}
@@ -568,15 +741,21 @@ class LiveEngine:
 
     def state(self) -> dict:
         with self.lock:
+            if self.m15 is None:
+                return {"booting": True, "source": self.source, "symbol": self.symbol,
+                        "interval": self.interval, "error": self.error,
+                        "connectivity_failed": self.connectivity_failed}
             r = self.runner
             plan = r.plan if r else None
             st = r.state if r else None
             steps = [_compact(s, r.episode_id) for s in (r.ep.steps if r and r.ep else [])]
             if r and not r.ep and r.skip_events:
                 steps = [_compact(s, r.episode_id) for s in r.skip_events]
+            market = (f"{self.source}_live", self.symbol, self.interval)
+            history = [h for h in self.history if h.get("market") == market]
             last_dec = next((s for s in reversed(steps) if s["kind"] == "decision"), None)
             if last_dec is None:
-                for h in reversed(self.history):
+                for h in reversed(history):
                     last_dec = next((s for s in reversed(h["steps"]) if s["kind"] == "decision"), None)
                     if last_dec:
                         break
@@ -590,7 +769,7 @@ class LiveEngine:
                 lb = (plan.lower - half, plan.lower + half)
             return {
                 "symbol": self.symbol, "interval": self.interval, "high_interval": self.high_interval,
-                "presets": C.PRESET_SYMBOLS, "intervals": list(C.TF_PAIR.keys()),
+                "source": self.source, "presets": _presets(self.source), "intervals": list(C.TF_PAIR.keys()),
                 "price": self.price, "atr_mult": C.ATR_MULT,
                 "atr": (float(self.m15["atr"].iloc[-1])
                         if self.m15 is not None and len(self.m15)
@@ -599,6 +778,7 @@ class LiveEngine:
                 "countdown": max(0, countdown) if countdown is not None else None,
                 "tf_sec": self.tf_sec,
                 "error": self.error,
+                "connectivity_failed": self.connectivity_failed,
                 "ai": {"paused": self.paused, "busy": self.ai_busy, "task": self.ai_task,
                        "phase": r.phase if r else "planning",
                        "skip_left": r.skip_left if r else 0,
@@ -615,7 +795,7 @@ class LiveEngine:
                 "tentative_fill": tent,
                 "last_decision": last_dec,
                 "timeline": steps,
-                "history": self.history[-8:],
+                "history": history[-8:],
             }
 
     def _view_pos_pend(self, st):
@@ -638,6 +818,8 @@ class LiveEngine:
 
     def bars(self) -> dict:
         with self.lock:
+            if self.m15 is None:
+                return {"booting": True}
             m = self.m15.tail(400)
             h = self.h1.tail(200)
             pack = lambda df: [{"time": int(t), "open": o, "high": hi, "low": lo, "close": c,
@@ -646,16 +828,22 @@ class LiveEngine:
                                for t, o, hi, lo, c, e, v in zip(df["time"], df["open"], df["high"],
                                                                 df["low"], df["close"], df["ema20"],
                                                                 df["tick_volume"])]
-            return {"m15": pack(m), "h1": pack(h),
+            return {"market": [self.source, self.symbol, self.interval], "m15": pack(m), "h1": pack(h),
                     "forming": self.forming, "forming_h1": self.forming_h1}
 
     def heat_payload(self, since: int = 0) -> dict:
         """页面画挂单热力图和成交量分布用。只给图上能看到的那段时间。"""
         with self.lock:
+            if self.heat is None:
+                return {"available": False}
             m = self.m15
+            if m is None:
+                return {"booting": True}
             first = int(m["time"].iloc[-min(400, len(m))])
             tf, price = self.tf_sec, self.price
-        return self.heat.payload(tf, max(int(since or 0), first), price)
+            data = self.heat.payload(tf, max(int(since or 0), first), price)
+            data["key"] = f"{self.source}:{data['key']}"
+            return data
 
     def trace(self) -> dict:
         with self.lock:

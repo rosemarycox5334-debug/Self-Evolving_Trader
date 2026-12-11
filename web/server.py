@@ -21,7 +21,8 @@ VIZ = ROOT / "viz"
 PORT = 8777
 
 app = FastAPI(title="Self-Evolving Trader Live")
-engine = LiveEngine(*saved_market())      # 上次用的品种和周期；第一次用默认的 XAUUSDT 15m
+symbol, interval, source = saved_market()
+engine = LiveEngine(symbol, interval, source=source)
 
 
 @app.on_event("startup")
@@ -37,22 +38,16 @@ def index():
 
 @app.get("/api/state")
 def api_state():
-    if engine.m15 is None:
-        return JSONResponse({"booting": True, "error": engine.error})
     return JSONResponse(engine.state())
 
 
 @app.get("/api/bars")
 def api_bars():
-    if engine.m15 is None:
-        return JSONResponse({"booting": True})
     return JSONResponse(engine.bars())
 
 
 @app.get("/api/heat")
 def api_heat(since: int = 0):
-    if engine.m15 is None:
-        return JSONResponse({"booting": True})
     return JSONResponse(engine.heat_payload(since))
 
 
@@ -69,7 +64,7 @@ def api_toggle():
 @app.post("/api/switch")
 async def api_switch(req: Request):
     body = await req.json()
-    return JSONResponse(engine.request_switch(body.get("symbol"), body.get("interval")))
+    return JSONResponse(engine.request_switch(body.get("symbol"), body.get("interval"), body.get("source")))
 
 
 @app.get("/api/config")
@@ -81,6 +76,13 @@ def api_config():
 async def api_set_config(req: Request):
     body = await req.json()
     return JSONResponse(engine.set_config(body))
+
+
+@app.post("/api/feishu/test")
+def api_feishu_test(req: Request):
+    if req.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        return JSONResponse({"ok": False, "error": "请从飞书通知设置中发起测试"}, status_code=415)
+    return JSONResponse(engine.test_feishu())
 
 
 @app.get("/api/stream")
