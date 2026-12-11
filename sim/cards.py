@@ -259,8 +259,9 @@ def _append(path: Path, cards: list[dict]):
             fh.write(json.dumps(c, ensure_ascii=False) + "\n")
 
 
-def load_cards(cycle: str) -> list[dict]:
-    return _load(_card_file(cycle))
+def load_cards(cycle: str, *, directory: Path | None = None) -> list[dict]:
+    path = _card_file(cycle) if directory is None else directory / f"{_safe_cycle(cycle)}.jsonl"
+    return _load(path)
 
 
 def save_cards(cards: list[dict]):

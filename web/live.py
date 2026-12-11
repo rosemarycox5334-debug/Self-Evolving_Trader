@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 import collections
+import copy
 import dataclasses
 import json
 import logging
@@ -171,6 +172,7 @@ class LiveEngine:
         self.stream_cur = {"id": 0, "reasoning": "", "content": "", "t": 0, "phase": "", "done": True}
         self.stream_log: list[dict] = []       # 过去几段，新的在后
         self.switch_req: dict | None = None     # 待处理的切换请求
+        self._preview_requested = False
         self._poll_wakeup = threading.Event()
         LIVE_EP_DIR.mkdir(parents=True, exist_ok=True)
         LIVE_CARDS_DIR.mkdir(parents=True, exist_ok=True)
@@ -228,7 +230,7 @@ class LiveEngine:
             self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "",
                                "t": int(time.time()), "phase": phase, "done": False}
             self.ai_busy = True
-            self.ai_task = "开局判周期" if phase == "plan" else "逐根决策"
+            self.ai_task = {"plan": "开局判周期", "preview": "手动收盘分析"}.get(phase, "逐根决策")
             self.stream_cond.notify_all()
 
     def _make_sink(self, phase: str, try_idx: int = 0):
@@ -257,7 +259,7 @@ class LiveEngine:
         self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "",
                            "t": int(time.time()), "phase": phase, "done": False}
         self.ai_busy = True
-        self.ai_task = "开局判周期" if phase == "plan" else "逐根决策"
+        self.ai_task = {"plan": "开局判周期", "preview": "手动收盘分析"}.get(phase, "逐根决策")
         self.stream_cond.notify_all()
 
     def _flush_stream(self):
@@ -393,7 +395,13 @@ class LiveEngine:
                 time.sleep(20)
 
     def _worker_step(self):
-        if self.paused or self.m15 is None or self.switch_req:
+        if self.m15 is None or self.switch_req:
+            return 1
+        if self._preview_requested:
+            self._preview_requested = False
+            self._analyze_latest_close()
+            return 0
+        if self.paused:
             return 1
         if self.runner is None or self.runner.done:
             if self.runner is not None and self.runner.done:
@@ -424,6 +432,20 @@ class LiveEngine:
                                    decision.get("reason") or "")).start()
         return 0
 
+    def _analyze_latest_close(self):
+        """手动快照只供查看，不推进模拟局，也不创建挂单或发通知。"""
+        if self.ai is None or self.runner is None:
+            self._new_episode()
+        with self.lock:
+            ctx = self.m15.tail(C.CONTEXT_BARS).reset_index(drop=True)
+            state = copy.deepcopy(self.runner.state)
+        previous_cycle = self.ai.last_cycle
+        try:
+            self.ai.decide(ctx, state, phase="preview")
+        finally:
+            self.ai.last_cycle = previous_cycle
+            self._set_busy(False)
+
     def _task_name(self) -> str:
         ph = self.runner.phase if self.runner else "planning"
         return {"skipping": "跳过计数", "waiting": "等价格碰区间",
@@ -452,7 +474,8 @@ class LiveEngine:
     def _prepare_ai(self, df, last_idx: int):
         """建好 AIDecider + runner（开局 plan 之前）。调用方已持锁或在单线程里。"""
         self.ai = AIDecider(card_provider=CARDS.make_provider(),
-                            around_time=int(df["time"].iloc[last_idx]))
+                            around_time=int(df["time"].iloc[last_idx]),
+                            max_tokens_plan=None, max_tokens_decide=None)
         self.ai.stream_open = self._open_stream      # 一根K线决策开始时开一段
         self.ai.stream_factory = self._make_sink     # 每次调用模型写入当前段，重试并进来
         self.ai.stream_end = self._flush_stream
@@ -518,7 +541,8 @@ class LiveEngine:
             market = self.switch_req or {"source": self.source, "symbol": self.symbol, "interval": self.interval}
         source, interval = market["source"], market["interval"]
         return {
-            **market, "high_interval": C.TF_PAIR[interval],
+            "source": source, "symbol": market["symbol"], "interval": interval,
+            "high_interval": C.TF_PAIR[interval],
             "presets": _presets(source), "intervals": list(C.TF_PAIR.keys()),
             "sources": SOURCES,
             "atr_mult": C.ATR_MULT, "min_tp1_atr": C.MIN_TP1_ATR,
@@ -559,10 +583,12 @@ class LiveEngine:
             changed.append("模型")
         # 品种/周期切换走 request_switch（会作废当前局重开）
         if any(k in body for k in ("symbol", "interval", "source")):
-            r = self.request_switch(body.get("symbol"), body.get("interval"), body.get("source"))
+            analyze_now = body.get("analyze_now") is True
+            r = self.request_switch(body.get("symbol"), body.get("interval"), body.get("source"),
+                                    analyze_now=analyze_now)
             if not r.get("ok"):
                 return r
-            changed.append("行情设置")
+            changed.append("行情设置（已请求分析最新收盘 K 线）" if analyze_now else "行情设置")
         with self.lock:
             previous_url = self.feishu_webhook_url
             if "feishu_webhook_url" in body:
@@ -573,7 +599,8 @@ class LiveEngine:
                 return {"ok": False, "error": "设置未能存盘"}
         return {"ok": True, "changed": changed, "config": self.get_config()}
 
-    def request_switch(self, symbol: str | None, interval: str | None, source: str | None = None) -> dict:
+    def request_switch(self, symbol: str | None, interval: str | None, source: str | None = None,
+                       *, analyze_now: bool = False) -> dict:
         with self.lock:
             current = self.switch_req or {"source": self.source, "symbol": self.symbol, "interval": self.interval}
         target = current["source"] if source is None else source
@@ -601,7 +628,7 @@ class LiveEngine:
             except Exception:
                 return {"ok": False, "error": f"{_SOURCE_NAMES[target]}行情不可用或未找到品种：{sym}"}
         with self.lock:
-            self.switch_req = {"source": target, "symbol": sym, "interval": iv}
+            self.switch_req = {"source": target, "symbol": sym, "interval": iv, "analyze_now": analyze_now}
             self._poll_wakeup.set()
         return {"ok": True, "pending": True}
 
@@ -612,8 +639,12 @@ class LiveEngine:
             with self.lock:
                 req = self.switch_req
                 self.switch_req = None
-                if not req or (req["source"], req["symbol"], req["interval"]) == (self.source, self.symbol, self.interval):
+                if not req:
                     return
+                if (req["source"], req["symbol"], req["interval"]) == (self.source, self.symbol, self.interval):
+                    self._preview_requested |= req["analyze_now"]
+                    return
+                self._preview_requested = req["analyze_now"]
                 self._abandon(f"切换到 {req['source']} {req['symbol']} {req['interval']}")
                 old_heat = self.heat
                 self.source, self.symbol, self.interval = req["source"], req["symbol"], req["interval"]
@@ -657,9 +688,8 @@ class LiveEngine:
                 new_cards = CARDS.extract_cards_from_episode(d, df)
                 for c in new_cards:
                     c["symbol"] = self.symbol
-                    f = LIVE_CARDS_DIR / f"{c['cycle'] if c['cycle'] in C.CYCLES else '震荡区间'}.jsonl"
-                    with f.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(c, ensure_ascii=False) + "\n")
+                # 实盘卡和回测卡写进同一个卡库 knowledge/cards/（不再分 cards_live）
+                CARDS.save_cards(new_cards)
             except Exception:
                 traceback.print_exc()
             self.pending_labels.append(ep.episode_id)

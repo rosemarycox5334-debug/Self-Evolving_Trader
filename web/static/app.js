@@ -541,7 +541,7 @@
 
   /* ---------------- AI 实时分析（SSE 流式 + 打字机） ---------------- */
   const PHASE_NAME = { planning: "开局判周期", skipping: "重新判周期", waiting: "等待入场",
-                       engaged: "逐根决策", plan: "开局判周期", decide: "逐根决策" };
+                       engaged: "逐根决策", plan: "开局判周期", decide: "逐根决策", preview: "手动收盘分析" };
   const segs = new Map();            // id -> 段
   let streamAtBottom = true, liveSeg = null;
   const pane = $("streamPane");
@@ -565,8 +565,12 @@
   }
   const partialNum = (raw, key) => { const m = raw.match(new RegExp(`"${key}"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)\\s*[,}]`)); return m ? Number(m[1]) : null; };
 
-  function chipsHtml(raw) {
+  function chipsHtml(raw, phase) {
     const out = [];
+    // plan(开局判周期)阶段 AI 写的只是"设想的交易计划"，引擎还没到下单阶段，加标注避免误以为已挂单
+    if (phase === "plan" && /"action"\s*:\s*"(place_stop|place_limit)"/.test(raw)) {
+      out.push('<span class="badge" style="background:rgba(251,191,36,.18);color:#fbbf24">设想 · 未下单</span>');
+    }
     const cyc = partialStr(raw, "cycle");
     const act = partialStr(raw, "action");
     if (act !== null && raw.includes('"action"') && /"action"\s*:\s*"[^"]*"/.test(raw)) {
@@ -598,7 +602,7 @@
       <div class="ana-chips"></div><div class="ana"></div>`;
     pane.appendChild(el);
     const g = { id: d.id, el, think: el.querySelector(".think"), thinkTxt: el.querySelector(".think-txt"),
-                chips: el.querySelector(".ana-chips"), ana: el.querySelector(".ana"),
+                chips: el.querySelector(".ana-chips"), ana: el.querySelector(".ana"), phase: d.phase,
                 rRaw: "", cRaw: "", rShown: 0, aShown: 0, chipSig: "", done: false };
     segs.set(d.id, g);
     while (segs.size > 8) { const [k, v] = segs.entries().next().value; v.el.remove(); segs.delete(k); }
@@ -630,7 +634,7 @@
       const html = esc(shown) + caret;
       if (g.ana.__h !== html) { g.ana.innerHTML = html; g.ana.__h = html; }
       const sig = g.cRaw.length;
-      if (sig !== g.chipSig) { g.chipSig = sig; const ch = chipsHtml(g.cRaw); if (g.chips.__h !== ch) { g.chips.innerHTML = ch; g.chips.__h = ch; } }
+      if (sig !== g.chipSig) { g.chipSig = sig; const ch = chipsHtml(g.cRaw, g.phase); if (g.chips.__h !== ch) { g.chips.innerHTML = ch; g.chips.__h = ch; } }
     }
     if (streamAtBottom) pane.scrollTop = pane.scrollHeight;
     requestAnimationFrame(typeLoop);
@@ -760,6 +764,29 @@
 
   /* ---------------- 设置页 ---------------- */
   let cfgLoaded = false, CFG = {};
+  function bindCardSummary() {
+    const summary = $("cardsSummary");
+    let requestId = 0;
+    const load = async () => {
+      const id = ++requestId;
+      summary.textContent = "正在读取经验卡…";
+      try {
+        const response = await fetch(`/api/experience-cards`, { cache: "no-store" });
+        if (!response.ok) throw new Error("经验卡请求失败");
+        const data = await response.json();
+        if (id !== requestId || !summary.isConnected) return;
+        summary.innerHTML = `<table><caption>各市场周期经验卡库存</caption><thead><tr>
+          <th scope="col">市场周期</th><th scope="col">总数</th><th scope="col">盈利</th><th scope="col">亏损</th><th scope="col">其他</th>
+          </tr></thead><tbody>${data.cycles.map(row => `<tr>
+          <th scope="row">${esc(row.cycle)}</th><td>${esc(row.total)}</td><td>${esc(row.wins)}</td><td>${esc(row.losses)}</td><td>${esc(row.other)}</td></tr>`).join("")}</tbody></table>`;
+      } catch {
+        if (id === requestId && summary.isConnected) summary.textContent = "读取经验卡失败，请点击刷新重试。";
+      }
+    };
+    $("refreshCards").onclick = load;
+    load();
+  }
+
   async function loadSettings(config) {
     try { CFG = config || await (await fetch("/api/config", { cache: "no-store" })).json(); } catch { return; }
     const isBinance = isBinanceSource(CFG.source);
@@ -782,17 +809,22 @@
     $("tab-settings").innerHTML = `
       <div class="card"><div class="card-h"><span class="card-t">ASSIST · AI 辅助数据</span>
         <span class="muted small">仅币安可用</span></div>
-        <div class="set-row"><label>用订单流/期权数据辅助Ai判断</label>
-          ${assistSwitch("setOF", "用订单流和期权数据辅助 AI 判断", CFG.orderflow, isBinance, "仅币安可用")}</div>
-        <div class="set-hint">现货和合约模式都可开启。数据来自同品种的币安合约及期权接口，包括持仓量、主动买卖比、多空比和期权墙/IV。现货模式下仅作辅助参考，不改变主图行情；取不到的部分自动跳过。</div>
-        <div class="set-row"><label>用挂单热力图/成交量分布图辅助Ai判断</label>
-          ${assistSwitch("setHeatAI", "用挂单热力图和成交量分布辅助 AI 判断", CFG.heat_ai, isBinance, "仅币安可用")}</div>
-        <div class="set-hint">勾选后，把挂单热力图和成交量分布变成数字发给 AI：挂单墙（含已持续多久、较前 5 分钟的变化）、现价上下 1 个 ATR 内的买卖挂单量比，以及成交量分布（POC、价值区、现价位置、高/低成交量价位）。和上面的开关各管各的；图上显不显示由下面"图上显示"管。</div></div>
+        <div class="settings-item">
+          <div class="set-row"><label>用订单流/期权数据辅助Ai判断</label>
+            ${assistSwitch("setOF", "用订单流和期权数据辅助 AI 判断", CFG.orderflow, isBinance, "仅币安可用")}</div>
+          <div class="set-hint">现货和合约模式都可开启。数据来自同品种的币安合约及期权接口，包括持仓量、主动买卖比、多空比和期权墙/IV。现货模式下仅作辅助参考，不改变主图行情；取不到的部分自动跳过。</div>
+        </div>
+        <div class="settings-item">
+          <div class="set-row"><label>用挂单热力图/成交量分布图辅助Ai判断</label>
+            ${assistSwitch("setHeatAI", "用挂单热力图和成交量分布辅助 AI 判断", CFG.heat_ai, isBinance, "仅币安可用")}</div>
+          <div class="set-hint">勾选后，把挂单热力图和成交量分布变成数字发给 AI：挂单墙（含已持续多久、较前 5 分钟的变化）、现价上下 1 个 ATR 内的买卖挂单量比，以及成交量分布（POC、价值区、现价位置、高/低成交量价位）。和上面的开关各管各的；图上显不显示由下面"图上显示"管。</div>
+        </div>
+      </div>
 
       <div class="card"><div class="card-h"><span class="card-t">SOURCE · 数据源</span></div>
         <div class="set-row"><label for="setSource">数据源</label><select class="sel source-control" id="setSource">${sa}</select></div>
         <div class="set-hint">${sourceHint}</div>
-        ${isBinance ? `<div class="set-row">
+        ${isBinance ? `<div class="set-row settings-actions">
           <span class="set-label">还没有注册币安账号？</span>
           <a class="icon-btn source-control source-register" href="https://share.note.youdao.com/s/lzDejOv" target="_blank" rel="noopener noreferrer">注册币安账户</a>
         </div>` : ""}</div>
@@ -806,7 +838,7 @@
         </form>
         <div class="set-row"><label>当前周期</label><select class="sel w" id="setTf">${iv}</select></div>
         <div class="set-row"><label>大周期</label><span class="set-val" id="setHigh">${CFG.high_interval}（自动）</span></div>
-        <div class="set-hint">可选常用品种，也可手动${symbolHint}切换市场设置会结束当前模拟局。</div></div>
+        <div class="set-hint settings-footer">可选常用品种，也可手动${symbolHint}切换市场设置会结束当前模拟局。点「应用」会额外分析最新已收盘 K 线，仅供查看，不会挂单。</div></div>
 
       <div class="card"><div class="card-h"><span class="card-t">MODEL · 模型</span>
         <span class="muted small">${CFG.model && CFG.model.is_custom ? "自定义" : "默认网关"}</span></div>
@@ -817,29 +849,41 @@
         <div class="set-row"><label>API Key</label>
           <input class="txt w" id="setKey" type="password" autocomplete="off"
                  placeholder="${CFG.model && CFG.model.has_key ? esc(CFG.model.key_mask) + "（留空=不改）" : "填入你的 Key"}"></div>
-        <div class="set-row" style="flex-wrap:wrap;gap:8px">
+        <div class="set-row settings-actions" style="flex-wrap:wrap;gap:8px">
           <button type="button" class="icon-btn" id="openTokenGuide" aria-haspopup="dialog">获取无限分析 Token 方法</button>
           <span class="muted small" id="modelMsg" role="status" style="margin-left:auto"></span>
           <button class="icon-btn" id="saveModel">
             <svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg>保存模型</button></div>
-        <div class="set-hint">填你自己的 OpenAI 兼容接口。URL 到 /v1 为止，Key 存在本地、不提交；留空用默认网关。改了下一次调用生效。</div></div>
+        <div class="set-hint settings-footer">填你自己的 OpenAI 兼容接口。URL 到 /v1 为止，Key 存在本地、不提交；留空用默认网关。改了下一次调用生效。</div></div>
+
+      <div class="card experience-cards"><div class="card-h"><span class="card-t">CARDS · 经验卡库</span>
+        <button type="button" class="icon-btn" id="refreshCards">刷新</button></div>
+        <div id="cardsSummary" class="cards-summary" role="status">正在读取经验卡…</div>
+      </div>
 
       <div class="card"><div class="card-h"><span class="card-t">RULES · 规则参数</span></div>
-        <div class="set-row"><label>TP1 最小盈利</label>
-          <div class="stepper"><button data-f="min_tp1_atr" data-d="-0.5">−</button>
-          <b id="vMinTp1">${CFG.min_tp1_atr}</b><span>ATR</span>
-          <button data-f="min_tp1_atr" data-d="0.5">+</button></div></div>
-        <div class="set-hint">AI 给的 TP1 不到这么多 ATR，程序打回让它重挑，最多 ${CFG.min_tp1_retry} 次。<span id="hintTp1Pts" class="pts"></span></div>
-        <div class="set-row"><label>区间宽度</label>
-          <div class="stepper"><button data-f="atr_mult" data-d="-0.25">−</button>
-          <b id="vAtr">${CFG.atr_mult}</b><span>ATR</span>
-          <button data-f="atr_mult" data-d="0.25">+</button></div></div>
-        <div class="set-hint">支撑/阻力各上下加减这么多 ATR 形成区间带。<span id="hintZonePts" class="pts"></span></div>
-        <div class="set-row"><label>每侧发经验卡</label>
-          <div class="stepper"><button data-f="cards_per_side" data-d="-5">−</button>
-          <b id="vCards">${CFG.cards_per_side}</b><span>张</span>
-          <button data-f="cards_per_side" data-d="5">+</button></div></div>
-        <div class="set-hint">每次决策给 AI 看多少张盈利卡 + 多少张亏损卡。</div></div>
+        <div class="settings-item">
+          <div class="set-row"><label>TP1 最小盈利</label>
+            <div class="stepper"><button data-f="min_tp1_atr" data-d="-0.5">−</button>
+            <b id="vMinTp1">${CFG.min_tp1_atr}</b><span>ATR</span>
+            <button data-f="min_tp1_atr" data-d="0.5">+</button></div></div>
+          <div class="set-hint">AI 给的 TP1 不到这么多 ATR，程序打回让它重挑，最多 ${CFG.min_tp1_retry} 次。<span id="hintTp1Pts" class="pts"></span></div>
+        </div>
+        <div class="settings-item">
+          <div class="set-row"><label>区间宽度</label>
+            <div class="stepper"><button data-f="atr_mult" data-d="-0.25">−</button>
+            <b id="vAtr">${CFG.atr_mult}</b><span>ATR</span>
+            <button data-f="atr_mult" data-d="0.25">+</button></div></div>
+          <div class="set-hint">支撑/阻力各上下加减这么多 ATR 形成区间带。<span id="hintZonePts" class="pts"></span></div>
+        </div>
+        <div class="settings-item">
+          <div class="set-row"><label>每侧发经验卡</label>
+            <div class="stepper"><button data-f="cards_per_side" data-d="-5">−</button>
+            <b id="vCards">${CFG.cards_per_side}</b><span>张</span>
+            <button data-f="cards_per_side" data-d="5">+</button></div></div>
+          <div class="set-hint">每次决策给 AI 看多少张盈利卡 + 多少张亏损卡。</div>
+        </div>
+      </div>
 
       <div class="card"><div class="card-h"><span class="card-t">CHART · 图上显示</span></div>
         <div class="set-row"><label>副图显示</label>
@@ -848,12 +892,17 @@
         <div class="set-hint">主图下面那一格。默认成交量；也可以换成大周期（${CFG.high_interval}）K 线看大方向。只改显示，不影响 AI。</div></div>
 
       <div class="card"><div class="card-h"><span class="card-t">CHART · 图上叠加</span><span class="muted small">仅币安可用</span></div>
-        <div class="set-row"><label>挂单热力图</label>
-          <label class="switch"><input type="checkbox" id="setHeat" ${isBinance && showHeat ? "checked" : ""} ${auxDisabled}><span class="slider"></span></label></div>
-        <div class="set-hint">画在 K 线下面。青色是买单，红色是卖单，越亮挂单越多。币安不给历史挂单，从服务启动那刻起攒；只覆盖现价附近。</div>
-        <div class="set-row"><label>成交量分布</label>
-          <label class="switch"><input type="checkbox" id="setVP" ${isBinance && showVP ? "checked" : ""} ${auxDisabled}><span class="slider"></span></label></div>
-        <div class="set-hint">靠右的紫色横条，近 72 小时，按 1 分钟 K 线估算。金色虚线是 POC（成交最多的价位），亮条是 70% 价值区。</div></div>
+        <div class="settings-item">
+          <div class="set-row"><label for="setHeat">挂单热力图</label>
+            <label class="switch"><input type="checkbox" id="setHeat" aria-describedby="setHeatHint" ${isBinance && showHeat ? "checked" : ""} ${auxDisabled}><span class="slider"></span></label></div>
+          <div class="set-hint" id="setHeatHint">画在 K 线下面。青色是买单，红色是卖单，越亮挂单越多。币安不给历史挂单，从服务启动那刻起攒；只覆盖现价附近。</div>
+        </div>
+        <div class="settings-item">
+          <div class="set-row"><label for="setVP">成交量分布</label>
+            <label class="switch"><input type="checkbox" id="setVP" aria-describedby="setVPHint" ${isBinance && showVP ? "checked" : ""} ${auxDisabled}><span class="slider"></span></label></div>
+          <div class="set-hint" id="setVPHint">靠右的紫色横条，近 72 小时，按 1 分钟 K 线估算。金色虚线是 POC（成交最多的价位），亮条是 70% 价值区。</div>
+        </div>
+      </div>
 
       <details class="blk"><summary>查看最近一次发给 AI 的内容</summary>
         <div style="padding:8px"><button class="icon-btn" id="traceBtn2">
@@ -866,12 +915,12 @@
         <div class="set-row"><label for="setFeishu">Webhook URL</label>
           <input class="txt w" id="setFeishu" type="password" autocomplete="off" spellcheck="false"
                  placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/…"></div>
-        <div class="set-row" style="justify-content:flex-end;gap:8px">
+        <div class="set-row settings-actions" style="justify-content:flex-end;flex-wrap:wrap;gap:8px">
           <button class="icon-btn" id="clearFeishu" ${CFG.feishu_configured ? "" : "disabled"}>关闭通知</button>
           <button class="icon-btn" id="saveFeishu">保存</button>
           <button type="button" class="icon-btn" id="testFeishu" ${CFG.feishu_configured ? "" : "disabled"}>发送测试</button></div>
         <div class="set-hint" id="feishuTestResult" role="status" hidden></div>
-        <div class="set-hint">测试使用已保存的 Webhook URL。实时模拟新增或更新挂单时发送纯文本信号，不发图片。只需要飞书自定义机器人的 Webhook URL；不支持签名校验。</div></div>`;
+        <div class="set-hint settings-footer">测试使用已保存的 Webhook URL。实时模拟新增或更新挂单时发送纯文本信号，不发图片。只需要飞书自定义机器人的 Webhook URL；不支持签名校验。</div></div>`;
 
     $("setSource").value = CFG.source; $("setSym").value = CFG.symbol; $("setTf").value = CFG.interval;
     const applyMarket = async (body) => {
@@ -889,7 +938,7 @@
       if (!symbol) { toast("请输入品种代码"); input.focus(); return; }
       if (!isMT5) symbol = symbol.toUpperCase();
       input.value = symbol;
-      if (symbol !== CFG.symbol) return applyMarket({ symbol });
+      return applyMarket({ symbol, analyze_now: true });
     };
     $("setTf").onchange = () => applyMarket({ interval: $("setTf").value });
     $("tab-settings").querySelectorAll(".stepper button").forEach(b => b.onclick = async () => {
@@ -993,6 +1042,7 @@
       }
     };
     $("traceBtn2").onclick = loadTrace;
+    bindCardSummary();
     cfgLoaded = true;
   }
   async function postCfg(body) {
@@ -1011,8 +1061,18 @@
     if (!t || !t.user) { $("traceBody").innerHTML = `<div class="empty">还没有发给 AI 的内容</div>`; return; }
     const blk = (title, body, open) => `<details class="blk"${open ? " open" : ""}><summary>${title}（${(body || "").length} 字）</summary><pre>${esc(body || "（空）")}</pre></details>`;
     const nCards = (t.cards_text || "").split("[例").length - 1;
+    const phase = { plan: "开局判周期", decide: "逐根决策", preview: "手动收盘分析（不挂单）" }[t.phase];
+    const endLabels = { done: "收到 [DONE]", eof: "流结束，未收到 [DONE]", response: "收到非流式响应", error: "请求异常" };
+    const diagnostics = Array.isArray(t.attempts) && t.attempts.length ? t.attempts.map(a => {
+      const end = endLabels[a.termination] || "未知";
+      const parsed = a.json_parsed ? "JSON 解析成功" : "未取得有效 JSON";
+      return `第 ${a.attempt} 次：结束原因 ${a.finish_reason ?? "接口未提供"}（${end}）\n`
+        + `思考 ${a.reasoning_chars} 字符 · 正文 ${a.content_chars} 字符 · ${parsed}`
+        + (a.error_type ? ` · ${a.error_type}` : "");
+    }).join("\n\n") : "本次调用没有诊断记录。";
     $("traceBody").innerHTML =
-      `<div class="muted small" style="margin-bottom:8px">阶段：${t.phase === "plan" ? "开局判周期" : "逐根决策"}</div>` +
+      `<div class="muted small" style="margin-bottom:8px">阶段：${esc(phase || "未知")}</div>` +
+      blk("模型调用诊断", diagnostics, true) +
       blk("AI 原始输出", t.raw_output, true) +
       blk(`经验卡（${nCards} 张）`, t.cards_text) +
       blk("当前行情 + 持仓（user）", t.user) +

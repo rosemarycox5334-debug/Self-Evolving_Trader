@@ -398,6 +398,24 @@ details.blk pre { margin: 0; padding: 10px; max-height: 420px; overflow: auto; w
 .set-val { font: 600 13px var(--mono); color: var(--accent); }
 .sel.w { min-width: 130px; }
 .set-hint { font-size: 11px; color: var(--muted); line-height: 1.5; margin: 2px 0 2px; }
+#tab-settings > .card { display: flex; flex-direction: column; gap: 8px; }
+#tab-settings .card-h, #tab-settings .set-row, #tab-settings .set-hint { margin: 0; }
+#tab-settings .card-h { padding-bottom: 3px; }
+#tab-settings .set-hint { line-height: 1.65; }
+#tab-settings .settings-item { display: flex; flex-direction: column; gap: 5px; }
+#tab-settings .settings-item + .settings-item, #tab-settings .settings-actions {
+  padding-top: 10px; border-top: 1px solid var(--border);
+}
+#tab-settings .settings-footer { padding-top: 2px; }
+#tab-settings .switch { flex: 0 0 42px; }
+#tab-settings .stepper { flex-shrink: 0; }
+#tab-settings .stepper b { min-width: 40px; }
+#tab-settings .stepper span { width: 24px; text-align: center; }
+.cards-summary { font-size: 12px; color: var(--muted); overflow-x: auto; }
+.cards-summary table { width: 100%; border-collapse: collapse; text-align: right; }
+.cards-summary caption { text-align: left; margin: 0 0 6px; }
+.cards-summary th, .cards-summary td { padding: 6px 5px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.cards-summary th:first-child { text-align: left; font-weight: 500; }
 .stepper { display: inline-flex; align-items: center; gap: 8px; }
 .stepper button { width: 26px; height: 26px; border-radius: 7px; cursor: pointer; font: 700 15px var(--mono); color: var(--accent); border: 1px solid rgba(94,234,212,.3); background: linear-gradient(180deg, rgba(94,234,212,.1), rgba(94,234,212,.02)); transition: background .15s, border-color .15s; }
 .stepper button:hover { background: rgba(94,234,212,.2); border-color: rgba(94,234,212,.6); }

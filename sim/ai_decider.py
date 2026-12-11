@@ -4,9 +4,13 @@
   card_provider(cycle, around_time) -> str  返回拼好的经验卡文本。
 """
 from __future__ import annotations
+import logging
 import pandas as pd
 from . import llm, prompt as P, config as C
 from .engine import ZonePlan, BarDecision, EpisodeState
+
+
+_LOG = logging.getLogger(__name__)
 
 
 class AIDecider:
@@ -27,21 +31,23 @@ class AIDecider:
         self.stream_end = None          # 实盘：callable()，一段结束
         self._turn_try = 0              # 本段内第几次调用模型（0=首次，>0=重试）
 
-    def _chat(self, system, user, max_tokens, phase="decide"):
+    def _chat(self, system, user, max_tokens, phase="decide", *, diagnostics=None):
         if self.stream_factory is not None:
             # 同一根 K 线内的多次调用（空输出重试 / TP1 重挑 / 区间重画）并进一段，
             # 由 _begin_turn/_end_turn 控制段边界；这里只在重试时插一个分隔标记。
             sink = self.stream_factory(phase, self._turn_try)
             self._turn_try += 1
             return llm.chat_stream(system, user, max_tokens=max_tokens,
-                                   temperature=self.temp, on_piece=sink)
+                                   temperature=self.temp, on_piece=sink, diagnostics=diagnostics)
         if self.stream_sink is not None:
             return llm.chat_stream(system, user, max_tokens=max_tokens,
-                                   temperature=self.temp, on_piece=self.stream_sink)
-        return llm.chat(system, user, max_tokens=max_tokens, temperature=self.temp)
+                                   temperature=self.temp, on_piece=self.stream_sink, diagnostics=diagnostics)
+        return llm.chat(system, user, max_tokens=max_tokens, temperature=self.temp, diagnostics=diagnostics)
 
-    def _begin_turn(self, phase: str):
+    def _begin_turn(self, phase: str, system: str, user: str, cards_text: str = ""):
         """一根 K 线的决策开始：开一段流（之后的重试都并进这一段）。"""
+        self.last_trace = {"phase": phase, "system": system, "user": user, "cards_text": cards_text,
+                           "raw_output": "", "attempts": []}
         self._turn_try = 0
         if self.stream_open is not None:
             self.stream_open(phase)
@@ -71,14 +77,10 @@ class AIDecider:
         system, user = P.build_plan_prompt(warmup, min_gap=min_width, atr=atr,
                                            extra=self._extra("plan"))       # 辅助数据放在最新K线之前
 
-        self._begin_turn("plan")
-        try:
-            d, raw = self._ask_json(system, user, self.mtp, "plan")
-        finally:
-            pass
+        self._begin_turn("plan", system, user)
+        d, raw = self._ask_json(system, user, self.mtp, "plan")
         extra_user = user
-        self.last_trace = {"phase": "plan", "system": system, "user": user,
-                           "cards_text": "", "raw_output": raw}
+        self.last_trace["raw_output"] = raw
         if d is None:
             # 兜底：用 warmup 高低点，周期默认震荡
             upper = float(warmup["high"].tail(50).max())
@@ -131,7 +133,7 @@ class AIDecider:
         return ZonePlan(cycle=cycle, upper=upper, lower=lower,
                         reason=str(d.get("reason", "")), skip=skip)
 
-    def decide(self, ctx: pd.DataFrame, state: EpisodeState) -> BarDecision:
+    def decide(self, ctx: pd.DataFrame, state: EpisodeState, *, phase: str = "decide") -> BarDecision:
         # 用上一根模型报告的周期选 seed 和卡（第一根用开局 plan 的周期）。
         cycle = self.last_cycle
         cards_text = ""
@@ -149,8 +151,8 @@ class AIDecider:
         system, user = P.build_decide_prompt(ctx, state_text, cycle, cards_text,
                                              min_tp1_pts=min_tp1_pts, atr=atr,
                                              extra=self._extra("decide"))   # 辅助数据放在最新K线之前
-        self._begin_turn("decide")
-        d, raw = self._ask_json(system, user, self.mtd, "decide")
+        self._begin_turn(phase, system, user, cards_text)
+        d, raw = self._ask_json(system, user, self.mtd, phase)
         # TP1 最小 ATR 校验：不够就把实情打回去，让 AI 重挑 tp1
         extra_user = user
         if d is not None and atr > 0:
@@ -169,13 +171,12 @@ class AIDecider:
                     f"不够。规则要求 TP1 距入场至少 {min_tp1_pts:.2f} 点"
                     f"（={C.MIN_TP1_ATR} 个 ATR，当前 ATR≈{atr:.2f}）。"
                     f"请把 TP1 放到更远的结构目标重做这次决策，其它字段照常，只输出 JSON。")
-                d2, raw2 = self._ask_json(system, extra_user, self.mtd, "decide")
+                d2, raw2 = self._ask_json(system, extra_user, self.mtd, phase)
                 if d2 is None:
                     break
                 d, raw = d2, raw2
 
-        self.last_trace = {"phase": "decide", "system": system, "user": extra_user,
-                           "cards_text": cards_text, "raw_output": raw}
+        self.last_trace.update(user=extra_user, raw_output=raw)
         self._end_turn()
         if d is None:
             return BarDecision("hold", reason="模型两次无JSON，保守不动")
@@ -202,15 +203,31 @@ class AIDecider:
     def _ask_json(self, system, user, max_tokens, phase):
         """调一次模型，取 JSON；偶发空输出重试一次。返回 (dict|None, 原始文本)。"""
         d, raw = None, ""
+        attempts = self.last_trace["attempts"]
         for _ in range(2):
-            txt, usage = self._chat(system, user, max_tokens, phase)
-            self._acc(usage)
-            raw = txt
+            diag = {"attempt": len(attempts) + 1, "finish_reason": None, "reasoning_chars": 0,
+                    "content_chars": 0, "termination": "error", "json_parsed": False}
             try:
-                d = llm.extract_json(txt)
-                break
-            except ValueError:
-                continue
+                txt, usage = self._chat(system, user, max_tokens, phase, diagnostics=diag)
+                self._acc(usage)
+                raw = txt
+                try:
+                    d = llm.extract_json(txt)
+                    diag["json_parsed"] = True
+                    break
+                except ValueError:
+                    continue
+            except Exception as exc:
+                diag["error_type"] = type(exc).__name__
+                self._end_turn()
+                raise
+            finally:
+                attempts.append(diag)
+                if not diag["json_parsed"] or diag["finish_reason"] == "length":
+                    _LOG.warning("AI %s attempt=%d finish_reason=%r termination=%s reasoning_chars=%d "
+                                 "content_chars=%d json_parsed=%s error_type=%s", phase, diag["attempt"],
+                                 diag["finish_reason"], diag["termination"], diag["reasoning_chars"],
+                                 diag["content_chars"], diag["json_parsed"], diag.get("error_type"))
         return d, raw
 
 

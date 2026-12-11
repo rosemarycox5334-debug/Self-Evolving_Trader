@@ -102,9 +102,9 @@ def _key() -> str:
 _load_overrides()
 
 
-def chat(system: str, user: str, max_tokens: int = 2048,
+def chat(system: str, user: str, max_tokens: int | None = 2048,
          temperature: float = 0.7, reasoning_effort: str = "low",
-         retries: int = 3) -> tuple[str, dict]:
+         retries: int = 3, *, diagnostics: dict | None = None) -> tuple[str, dict]:
     """发一次对话，返回 (正文文本, usage)。失败按状态码重试。
     reasoning_effort=low 让 DeepSeek 少想、快出 JSON（实测 reasoning 3000->~120）。"""
     payload = {
@@ -113,10 +113,11 @@ def chat(system: str, user: str, max_tokens: int = 2048,
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
-        "max_tokens": max_tokens,
         "temperature": temperature,
         "reasoning_effort": reasoning_effort,
     }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
     headers = {"content-type": "application/json", "authorization": f"Bearer {_key()}"}
     last = None
     for attempt in range(retries):
@@ -125,7 +126,14 @@ def chat(system: str, user: str, max_tokens: int = 2048,
                            json=payload, timeout=120)
             if r.status_code == 200:
                 d = r.json()
-                return d["choices"][0]["message"]["content"], d.get("usage", {})
+                choice = d["choices"][0]
+                message = choice["message"]
+                content = message.get("content") or ""
+                if diagnostics is not None:
+                    diagnostics.update(finish_reason=choice.get("finish_reason"), termination="response",
+                                       reasoning_chars=len(message.get("reasoning_content") or ""),
+                                       content_chars=len(content))
+                return content, d.get("usage", {})
             last = f"HTTP {r.status_code}: {r.text[:200]}"
             # 429 限流 / 524 网关超时 -> 退避重试；其它状态码直接抛
             if r.status_code in (429, 524, 500, 502, 503):
@@ -143,9 +151,9 @@ def chat(system: str, user: str, max_tokens: int = 2048,
 STREAM_SINK = None
 
 
-def chat_stream(system: str, user: str, max_tokens: int = 2048,
+def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
                 temperature: float = 0.3, reasoning_effort: str = "low",
-                on_piece=None) -> tuple[str, dict]:
+                on_piece=None, *, diagnostics: dict | None = None) -> tuple[str, dict]:
     """流式对话：边收边把片段喂给 on_piece(piece, kind)。返回 (正文, usage)。
     正文只取 content（思考只用于展示）。失败抛异常由上层兜底。"""
     import json as _json
@@ -153,12 +161,16 @@ def chat_stream(system: str, user: str, max_tokens: int = 2048,
     payload = {
         "model": _model(),
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "max_tokens": max_tokens, "temperature": temperature,
+        "temperature": temperature,
         "reasoning_effort": reasoning_effort, "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
     headers = {"content-type": "application/json", "authorization": f"Bearer {_key()}"}
     content, usage = [], {}
+    diag = diagnostics if diagnostics is not None else {}
+    diag.update(finish_reason=None, reasoning_chars=0, content_chars=0, termination="error")
     with httpx.stream("POST", f"{_base()}/chat/completions", headers=headers,
                       json=payload, timeout=180) as r:
         if r.status_code != 200:
@@ -168,6 +180,7 @@ def chat_stream(system: str, user: str, max_tokens: int = 2048,
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
+                diag["termination"] = "done"
                 break
             try:
                 chunk = _json.loads(data)
@@ -176,15 +189,22 @@ def chat_stream(system: str, user: str, max_tokens: int = 2048,
             if chunk.get("usage"):
                 usage = chunk["usage"]
             for ch in chunk.get("choices", []):
-                delta = ch.get("delta", {})
+                if ch.get("finish_reason") is not None:
+                    diag["finish_reason"] = ch["finish_reason"]
+                delta = ch.get("delta") or {}
                 rc = delta.get("reasoning_content")
-                if rc and sink:
-                    sink(rc, "reasoning")
+                if rc:
+                    diag["reasoning_chars"] += len(rc)
+                    if sink:
+                        sink(rc, "reasoning")
                 c = delta.get("content")
                 if c:
+                    diag["content_chars"] += len(c)
                     content.append(c)
                     if sink:
                         sink(c, "content")
+        else:
+            diag["termination"] = "eof"
     return "".join(content), usage
 
 
