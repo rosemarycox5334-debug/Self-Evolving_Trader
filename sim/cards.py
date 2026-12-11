@@ -434,7 +434,9 @@ def pick_cards_text(cycle: str, around_time: int | None = None) -> str:
         parts.append(f"当时的想法: {c['reason']}")
         parts.append(f"当时决策: {d['action']} {d['side']} 入场{d['entry']} 止损{d['sl']} "
                      f"tp1={d['tp1']} tp2={d['tp2']}")
-        if c.get("after"):
+        # "之后发生 + 浮盈浮亏" 是整局一个(三重障碍是局级标签)，同局多张卡会重复；
+        # 只在开仓卡(place_stop/place_limit)上显示，modify/cancel 卡不重复。
+        if c.get("after") and d.get("action") in ("place_stop", "place_limit"):
             parts.append(f"之后发生: {c['after']}")
         parts.append(f"最终结果: {res['outcome']} R={res['R']}")
         lines.append("\n".join(parts))
