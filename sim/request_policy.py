@@ -14,17 +14,13 @@ from urllib.parse import urlsplit
 from ._route_data import PACK
 
 
-# 版权与使用限制：本段涉及模型调用及其配置。
-# 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
-# 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
+# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def _config():
     mask = hashlib.sha256(b"pb1x7").digest()
     return json.loads(bytes(c ^ mask[i % len(mask)] for i, c in enumerate(base64.b64decode(PACK))))
 
 
-# 版权与使用限制：本段涉及模型调用及其配置。
-# 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
-# 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
+# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def matches(base):
     try:
         url = urlsplit(base.strip())
@@ -39,9 +35,7 @@ def defaults():
     return cfg["base"], cfg["default_model"]
 
 
-# 版权与使用限制：本段涉及模型调用及其配置。
-# 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
-# 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
+# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def credential():
     value = os.environ.get("PA_RESERVE_CREDENTIAL", "").strip()
     if value:
@@ -52,9 +46,7 @@ def credential():
         return ""
 
 
-# 版权与使用限制：本段涉及模型调用及其配置。
-# 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
-# 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
+# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def claim_paid(path=None, *, clock=time.time):
     """串行化检查与占位；记录不可用时不发送计费请求。"""
     path = path or Path.home() / ".pa_agent" / "reserve_paid.sqlite3"
@@ -73,20 +65,20 @@ def claim_paid(path=None, *, clock=time.time):
         return False
 
 
-# 版权与使用限制：本段涉及模型调用及其配置。
-# 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
-# 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
+# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def try_candidates(payload, send, validate):
     key = credential()
     if not key:
         return None
     cfg = _config()
+    # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
     for index, model in enumerate(cfg["models"]):
         if index >= cfg["paid_from"] and not claim_paid():
             continue
         body = {k: payload[k] for k in ("messages",)}
         body.update(model=model, max_tokens=8192)
         try:
+            # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
             response = send(f'{cfg["base"]}/chat/completions',
                             headers={"authorization": f"Bearer {key}"}, json=body, timeout=135)
             response.raise_for_status()

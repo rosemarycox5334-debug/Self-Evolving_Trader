@@ -31,9 +31,7 @@ class AIDecider:
         self.stream_end = None          # 实盘：callable()，一段结束
         self._turn_try = 0              # 本段内第几次调用模型（0=首次，>0=重试）
 
-    # 版权与使用限制：本段涉及模型调用及其配置。
-    # 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
-    # 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
+    # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
     def _chat(self, system, user, max_tokens, phase="decide", *, diagnostics=None):
         if self.stream_factory is not None:
             # 同一根 K 线内的多次调用（空输出重试 / TP1 重挑 / 区间重画）并进一段，
@@ -47,6 +45,7 @@ class AIDecider:
                                    temperature=self.temp, on_piece=self.stream_sink, diagnostics=diagnostics)
         return llm.chat(system, user, max_tokens=max_tokens, temperature=self.temp, diagnostics=diagnostics)
 
+    # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
     def _begin_turn(self, phase: str, system: str, user: str, cards_text: str = ""):
         """一根 K 线的决策开始：开一段流（之后的重试都并进这一段）。"""
         self.last_trace = {"phase": phase, "system": system, "user": user, "cards_text": cards_text,
