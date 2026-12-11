@@ -130,7 +130,8 @@ def _apply_request_options(payload: dict, effort: str) -> None:
 # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def chat(system: str, user: str, max_tokens: int | None = 2048,
          temperature: float = 0.7, reasoning_effort: str = "low",
-         retries: int = 3, *, diagnostics: dict | None = None) -> tuple[str, dict]:
+         retries: int = 3, *, diagnostics: dict | None = None,
+         candidate_parser=None) -> tuple[str, dict]:
     """发一次对话，返回 (正文文本, usage)。失败按状态码重试。"""
     payload = {
         "model": _model(),
@@ -146,7 +147,7 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
     base = _base().rstrip("/")
     special = request_policy.matches(base)
     if special:
-        recovered = request_policy.try_candidates(payload, httpx.post, extract_json)
+        recovered = request_policy.try_candidates(payload, httpx.post, candidate_parser or extract_json)
         if recovered is not None:
             content, usage, finish = recovered
             if diagnostics is not None:
@@ -190,7 +191,8 @@ STREAM_SINK = None
 # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
                 temperature: float = 0.3, reasoning_effort: str = "low",
-                on_piece=None, *, diagnostics: dict | None = None) -> tuple[str, dict]:
+                on_piece=None, *, diagnostics: dict | None = None,
+                candidate_parser=None) -> tuple[str, dict]:
     """流式对话：边收边把片段喂给 on_piece(piece, kind)。返回 (正文, usage)。
     正文只取 content（思考只用于展示）。失败抛异常由上层兜底。"""
     import json as _json
@@ -207,7 +209,7 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
     base = _base().rstrip("/")
     special = request_policy.matches(base)
     if special:
-        recovered = request_policy.try_candidates(payload, httpx.post, extract_json)
+        recovered = request_policy.try_candidates(payload, httpx.post, candidate_parser or extract_json)
         if recovered is not None:
             text, usage, finish = recovered
             if diagnostics is not None:

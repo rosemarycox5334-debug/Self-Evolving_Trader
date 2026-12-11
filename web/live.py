@@ -151,6 +151,7 @@ class LiveEngine:
         self.queue: collections.deque[int] = collections.deque()
         self.runner: EpisodeRunner | None = None
         self.ai: AIDecider | None = None
+        self._plan_retry_index: int | None = None
         self.paused = False
         self.ai_busy = False
         self.ai_task = ""
@@ -330,6 +331,39 @@ class LiveEngine:
                 yield ": ping\n\n"
 
     # ---------------- 行情轮询 ----------------
+    def _poll_market(self, h1_tick: int) -> int:
+        m, fm = self._feed.klines(self.symbol, self.interval, 8)
+        with self.lock:
+            previous = self.m15
+        last_t = int(previous["time"].iloc[-1])
+        fresh = m[m["time"] > last_t]
+        if len(fresh) and int(fresh["time"].iloc[0]) - last_t > self.tf_sec:
+            m, fm = self._feed.klines(self.symbol, self.interval, 200)
+            fresh = m[m["time"] > last_t]
+        updated = previous
+        if len(fresh):
+            base = previous[["time", "open", "high", "low", "close", "tick_volume"]]
+            updated = F.add_indicators(pd.concat([base, fresh], ignore_index=True), self.interval)
+        refresh_high = len(fresh) > 0 or h1_tick <= 0
+        if refresh_high:
+            h, fh = self._feed.klines(self.symbol, self.high_interval, BOOT_H1)
+            if h.empty:
+                raise RuntimeError("大周期无已收盘 K 线")
+            h = F.add_indicators(h, self.high_interval)
+            h1_tick = 2 if self.source == "tradingview" else 20
+        price = fm["close"] if fm else float(updated["close"].iloc[-1])
+        # 指标和大周期成功后才一起提交主图游标与决策队列，失败留待下轮补抓。
+        with self.lock:
+            self.m15, self.forming, self.price = updated, fm, price
+            if refresh_high:
+                self.h1, self.forming_h1 = h, fh
+            self.queue.extend(range(len(previous), len(updated)))
+            self.error = ""
+            self.connectivity_failed = False
+        if len(fresh):
+            self._check_labels()
+        return h1_tick - 1
+
     def _poll_loop(self):
         h1_tick = 0
         while True:
@@ -340,35 +374,7 @@ class LiveEngine:
                     self._bootstrap()
                     h1_tick = 2 if self.source == "tradingview" else 20
                     continue
-                m, fm = self._feed.klines(self.symbol, self.interval, 8)
-                new_idx = []
-                with self.lock:
-                    last_t = int(self.m15["time"].iloc[-1])
-                    fresh = m[m["time"] > last_t]
-                    if len(fresh):
-                        if int(fresh["time"].iloc[0]) - last_t > self.tf_sec:   # 断档太久：补抓
-                            m, fm = self._feed.klines(self.symbol, self.interval, 200)
-                            fresh = m[m["time"] > last_t]
-                        start = len(self.m15)
-                        base = self.m15[["time", "open", "high", "low", "close", "tick_volume"]]
-                        self.m15 = F.add_indicators(pd.concat([base, fresh], ignore_index=True), self.interval)
-                        new_idx = list(range(start, len(self.m15)))
-                    self.forming = fm
-                    self.price = fm["close"] if fm else float(self.m15["close"].iloc[-1])
-                if new_idx or h1_tick <= 0:
-                    h, fh = self._feed.klines(self.symbol, self.high_interval, BOOT_H1)
-                    with self.lock:
-                        self.h1 = F.add_indicators(h, self.high_interval)
-                        self.forming_h1 = fh
-                    h1_tick = 2 if self.source == "tradingview" else 20
-                h1_tick -= 1
-                if new_idx:
-                    with self.lock:
-                        self.queue.extend(new_idx)
-                    self._check_labels()
-                with self.lock:
-                    self.error = ""
-                    self.connectivity_failed = False
+                h1_tick = self._poll_market(h1_tick)
             except Exception as e:
                 name = _SOURCE_NAMES[self.source]
                 with self.lock:
@@ -464,12 +470,26 @@ class LiveEngine:
     def _new_episode(self):
         with self.lock:
             df = self.m15
-            last_idx = len(df) - 1
-            self.queue = collections.deque(j for j in self.queue if j > last_idx)
+            if self._plan_retry_index is None:
+                self._plan_retry_index = len(df) - 1
+            last_idx = self._plan_retry_index
             self._prepare_ai(df, last_idx)
+        self._begin_episode(df, last_idx)
+        with self.lock:
+            self.queue = collections.deque(j for j in self.queue if j > last_idx)
+            self._plan_retry_index = None
+
+    def _begin_episode(self, df, last_idx: int):
         self._set_busy(True, "开局判周期")
-        self.runner.begin(df, last_idx)
-        self._set_busy(False)
+        try:
+            self.runner.begin(df, last_idx)
+        except Exception:
+            # 失败的局不能留给逐根处理；保留起点和队列，下次重新开局。
+            with self.lock:
+                self.runner = self.ai = None
+            raise
+        finally:
+            self._set_busy(False)
 
     def _prepare_ai(self, df, last_idx: int):
         """建好 AIDecider + runner（开局 plan 之前）。调用方已持锁或在单线程里。"""
@@ -480,16 +500,15 @@ class LiveEngine:
         self.ai.stream_factory = self._make_sink     # 每次调用模型写入当前段，重试并进来
         self.ai.stream_end = self._flush_stream
         self.ai.extra_context = self._orderflow_ctx  # 勾选时注入订单流辅助
-        self.runner = EpisodeRunner(self.ai, self._next_id(), use_ticks=self.source == "binance")
+        # 本地历史报价属于固定品种和周期，不能用于实时行情的同根先后判定。
+        self.runner = EpisodeRunner(self.ai, self._next_id(), use_ticks=False)
 
     def _new_episode_at(self, df, last_idx: int):
         """从指定下标开局（历史回放用）：last_idx 是开局 plan 能看到的最后一根已收盘。
         与 _new_episode 唯一区别是起点可指定，其余（AI/卡/流式/落盘）完全一致。"""
         with self.lock:
             self._prepare_ai(df, last_idx)
-        self._set_busy(True, "开局判周期")
-        self.runner.begin(df, last_idx)
-        self._set_busy(False)
+        self._begin_episode(df, last_idx)
 
     def _abandon(self, why: str):
         r = self.runner
@@ -497,6 +516,7 @@ class LiveEngine:
             r._finish(why)
             self._finalize(r)
         self.runner = None
+        self._plan_retry_index = None
         self.queue.clear()
 
     # ---------------- 设置存盘 ----------------

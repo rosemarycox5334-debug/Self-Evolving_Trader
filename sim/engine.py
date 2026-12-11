@@ -107,17 +107,72 @@ def _touches_zone(bar, upper_band, lower_band) -> bool:
     return hit_up or hit_dn
 
 
+def _entry_triggers_up(order: Order) -> bool:
+    return (order.kind == "stop") == (order.side == "buy")
+
+
 def _fill_pending(order: Order, bar) -> bool:
     """挂单在这根 K 线是否成交（用 OHLC 判断）。"""
-    lo, hi = bar["low"], bar["high"]
-    if order.kind == "stop":
-        if order.side == "buy":
-            return hi >= order.entry
-        return lo <= order.entry
-    else:  # limit
-        if order.side == "buy":
-            return lo <= order.entry
-        return hi >= order.entry
+    if _entry_triggers_up(order):
+        return bar["high"] >= order.entry
+    return bar["low"] <= order.entry
+
+
+def _entry_bar_exit(pos: Position, order: Order, bar, bar_time: int, *, use_ticks: bool):
+    """成交当根只用确知不早于成交的价格推进出场。"""
+    up = _entry_triggers_up(order)
+
+    buy = pos.side == "buy"
+
+    def triggered(price):
+        return price >= order.entry if up else price <= order.entry
+
+    def at_price(price):
+        return _exit_hit(pos, {"low": price, "high": price}, bar_time, use_ticks=False)
+
+    lo, hi, close = bar["low"], bar["high"], bar["close"]
+    at_open = triggered(bar["open"])
+    if at_open:
+        # 开盘已成交：先处理开盘就越过的出场价，剩下整根都在成交之后。
+        result = at_price(bar["open"])
+        if result[0]:
+            return result
+        after_lo, after_hi = lo, hi
+    else:
+        # 只有触发方向的极值必然不早于成交；另一侧只用确定在之后的收盘价。
+        after_lo, after_hi = (close, hi) if up else (lo, close)
+
+    target = pos.tp2 if pos.half_closed else pos.tp1
+    sl_certain = after_lo <= pos.sl if buy else after_hi >= pos.sl
+    if at_open:
+        needs_ticks = sl_certain and (hi >= target if buy else lo <= target)
+    else:
+        opposite = pos.sl if order.kind == "stop" else target
+        needs_ticks = lo <= opposite if up else hi >= opposite
+    if needs_ticks and use_ticks and C.USE_TICK_FOR_SAME_BAR:
+        seg = D.ticks_in_bar(bar_time)
+        if seg is not None:
+            prices = seg["bid"].values  # ticks_in_bar 按时间升序
+            prices = prices[(lo <= prices) & (prices <= hi)]
+            if not at_open:
+                hits = np.flatnonzero(triggered(prices))
+                prices = prices[hits[0]:] if len(hits) else prices[:0]
+            stops = prices <= pos.sl if buy else prices >= pos.sl
+            # 缺失的 tick 不能把 K 线已证实的止损排到止盈之后。
+            if not sl_certain or stops.any():
+                targets = prices >= target if buy else prices <= target
+                for price in prices[stops | targets]:
+                    result = at_price(price)
+                    if result[0]:
+                        return result
+
+    if not at_open:
+        # 先处理触发方向极值，再处理收盘；不假定另一侧极值在成交之后。
+        result = at_price(hi if up else lo)
+        return result if result[0] else at_price(close)
+
+    # 开盘之后两侧都确认触及却无法排序时，沿用止损优先。
+    return _exit_hit(pos, bar, bar_time, use_ticks=False)
 
 
 def _exit_hit(pos: Position, bar, bar_time: int, *, use_ticks: bool = True):
@@ -306,6 +361,14 @@ class EpisodeRunner:
         self.ep.result_R = R
         self.done = True
 
+    def _finish_auto_exit(self, j, bar, exit_px, outcome):
+        st = self.state
+        R = _final_R(st.position, exit_px, st.risk, outcome)
+        self.ep.steps.append(_snap(j, bar, st, BarDecision("auto_exit"),
+                                   extra={"exit": exit_px, "outcome": outcome,
+                                          "half_closed": st.position.half_closed}))
+        self._finish(outcome, R)
+
     def _do_rezone(self, df, j, bar_time):
         self.plan, self.upper_band, self.lower_band, self.atr = _rezone(df, self.decider, j, self.atr)
         self.rezone_count += 1
@@ -379,21 +442,24 @@ class EpisodeRunner:
         if st.position is not None:
             done, exit_px, outcome = _exit_hit(st.position, bar, bar_time, use_ticks=self.use_ticks)
             if done:
-                R = _final_R(st.position, exit_px, st.risk, outcome)
-                self.ep.steps.append(_snap(j, bar, st, BarDecision("auto_exit"),
-                                           extra={"exit": exit_px, "outcome": outcome,
-                                                  "half_closed": st.position.half_closed}))
-                self._finish(outcome, R)
+                self._finish_auto_exit(j, bar, exit_px, outcome)
                 return
 
-        # 再判挂单是否成交。成交当根不判出场（避免偷看同根走势）。
+        # 再判挂单是否成交；只用成交后可确认的走势推进当根出场。
         if st.position is None and st.pending is not None and _fill_pending(st.pending, bar):
             o = st.pending
             st.position = Position(o.side, o.entry, o.sl, o.tp1, o.tp2)
             st.risk = abs(o.entry - o.sl)
             st.pending = None
-            self.ep.steps.append(_snap(j, bar, st, BarDecision("filled"),
-                                       extra={"filled_at": o.entry}))
+            fill = _snap(j, bar, st, BarDecision("filled"), extra={"filled_at": o.entry})
+            self.ep.steps.append(fill)
+            done, exit_px, outcome = _entry_bar_exit(st.position, o, bar, bar_time,
+                                                     use_ticks=self.use_ticks)
+            if done:
+                self._finish_auto_exit(j, bar, exit_px, outcome)
+            elif st.position.half_closed:
+                # 本根没有单独的出场步，成交步保留收盘时剩半仓的状态。
+                fill["position"] = asdict(st.position)
             return
 
         # 逐根决策（基于到当前根为止的上下文）

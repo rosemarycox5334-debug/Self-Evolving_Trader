@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 import logging
+import math
 import pandas as pd
 from . import llm, prompt as P, config as C
 from .engine import ZonePlan, BarDecision, EpisodeState
@@ -33,17 +34,21 @@ class AIDecider:
 
     # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
     def _chat(self, system, user, max_tokens, phase="decide", *, diagnostics=None):
+        options = {"candidate_parser": _parse_plan_json} if phase == "plan" else {}
         if self.stream_factory is not None:
             # 同一根 K 线内的多次调用（空输出重试 / TP1 重挑 / 区间重画）并进一段，
             # 由 _begin_turn/_end_turn 控制段边界；这里只在重试时插一个分隔标记。
             sink = self.stream_factory(phase, self._turn_try)
             self._turn_try += 1
             return llm.chat_stream(system, user, max_tokens=max_tokens,
-                                   temperature=self.temp, on_piece=sink, diagnostics=diagnostics)
+                                   temperature=self.temp, on_piece=sink,
+                                   diagnostics=diagnostics, **options)
         if self.stream_sink is not None:
             return llm.chat_stream(system, user, max_tokens=max_tokens,
-                                   temperature=self.temp, on_piece=self.stream_sink, diagnostics=diagnostics)
-        return llm.chat(system, user, max_tokens=max_tokens, temperature=self.temp, diagnostics=diagnostics)
+                                   temperature=self.temp, on_piece=self.stream_sink,
+                                   diagnostics=diagnostics, **options)
+        return llm.chat(system, user, max_tokens=max_tokens, temperature=self.temp,
+                        diagnostics=diagnostics, **options)
 
     # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
     def _begin_turn(self, phase: str, system: str, user: str, cards_text: str = ""):
@@ -89,7 +94,7 @@ class AIDecider:
             lower = float(warmup["low"].tail(50).min())
             self.last_cycle = "震荡区间"
             self._end_turn()
-            return ZonePlan("震荡区间", upper, lower, reason="模型两次无JSON，兜底用高低点")
+            return ZonePlan("震荡区间", upper, lower, reason="模型两次未返回有效区间，使用近期高低点")
 
         def _parse(dd):
             cyc = dd.get("cycle", "震荡区间")
@@ -214,7 +219,7 @@ class AIDecider:
                 self._acc(usage)
                 raw = txt
                 try:
-                    d = llm.extract_json(txt)
+                    d = _parse_plan_json(txt) if phase == "plan" else llm.extract_json(txt)
                     diag["json_parsed"] = True
                     break
                 except ValueError:
@@ -231,6 +236,22 @@ class AIDecider:
                                  diag["finish_reason"], diag["termination"], diag["reasoning_chars"],
                                  diag["content_chars"], diag["json_parsed"], diag.get("error_type"))
         return d, raw
+
+
+# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
+def _parse_plan_json(text: str) -> dict:
+    data = llm.extract_json(text)
+    if not isinstance(data, dict):
+        raise ValueError("开局区间必须是 JSON 对象")
+    for field in ("upper", "lower"):
+        value = data.get(field)
+        try:
+            price = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("开局区间缺少有效价位") from None
+        if isinstance(value, bool) or not math.isfinite(price) or price <= 0:
+            raise ValueError("开局区间缺少有效价位")
+    return data
 
 
 def _f(v):
