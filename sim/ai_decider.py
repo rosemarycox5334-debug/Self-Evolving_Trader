@@ -129,7 +129,7 @@ class AIDecider:
         self.last_cycle = cycle
         self._end_turn()
         return ZonePlan(cycle=cycle, upper=upper, lower=lower,
-                        reason=str(d.get("reason", ""))[:300], skip=skip)
+                        reason=str(d.get("reason", "")), skip=skip)
 
     def decide(self, ctx: pd.DataFrame, state: EpisodeState) -> BarDecision:
         # 用上一根模型报告的周期选 seed 和卡（第一根用开局 plan 的周期）。
@@ -196,7 +196,7 @@ class AIDecider:
             cycle=norm_cycle,
             upper=_f(d.get("upper")),
             lower=_f(d.get("lower")),
-            reason=str(d.get("reason", ""))[:500],
+            reason=str(d.get("reason", "")),
         )
 
     def _ask_json(self, system, user, max_tokens, phase):

@@ -592,6 +592,10 @@ class LiveEngine:
                 "symbol": self.symbol, "interval": self.interval, "high_interval": self.high_interval,
                 "presets": C.PRESET_SYMBOLS, "intervals": list(C.TF_PAIR.keys()),
                 "price": self.price, "atr_mult": C.ATR_MULT,
+                "atr": (float(self.m15["atr"].iloc[-1])
+                        if self.m15 is not None and len(self.m15)
+                        and pd.notna(self.m15["atr"].iloc[-1]) else None),
+                "min_tp1_atr": C.MIN_TP1_ATR,
                 "countdown": max(0, countdown) if countdown is not None else None,
                 "tf_sec": self.tf_sec,
                 "error": self.error,

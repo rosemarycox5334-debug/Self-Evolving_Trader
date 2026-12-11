@@ -365,6 +365,21 @@
     $("aiSub").textContent = err ? err.slice(0, 24) : sub;
   }
 
+  // 设置页：把 ATR 倍数换算成当前点数，实时显示（ATR 每根变）
+  function updateAtrPts(s) {
+    const t1 = $("hintTp1Pts"), zn = $("hintZonePts");
+    if (!t1 && !zn) return;          // 不在设置页
+    const atr = s.atr;
+    if (atr == null) {
+      if (t1) t1.textContent = ""; if (zn) zn.textContent = "";
+      return;
+    }
+    const mt = s.min_tp1_atr != null ? s.min_tp1_atr : (CFG.min_tp1_atr || 0);
+    const am = s.atr_mult != null ? s.atr_mult : (CFG.atr_mult || 0);
+    if (t1) t1.textContent = `当前 ATR≈${atr.toFixed(2)}，${mt}×ATR≈${(mt * atr).toFixed(1)} 点`;
+    if (zn) zn.textContent = `当前区间带宽≈${(2 * am * atr).toFixed(1)} 点`;
+  }
+
   function renderTop(s) {
     $("symName").textContent = s.symbol;
     $("tfChip").textContent = s.interval || "";
@@ -397,6 +412,7 @@
     $("cdLabel").textContent = `${s.interval || ""} 收盘`;
     const cd = s.countdown != null ? `${pad(Math.floor(s.countdown / 60))}:${pad(s.countdown % 60)} 后收盘` : "";
     $("streamSub").textContent = a.paused ? "已暂停" : a.busy ? `分析中 · ${a.task}` : `等待下一根 · ${cd}`;
+    updateAtrPts(s);
   }
 
   const PHASE = {
@@ -704,12 +720,12 @@
           <div class="stepper"><button data-f="min_tp1_atr" data-d="-0.5">−</button>
           <b id="vMinTp1">${CFG.min_tp1_atr}</b><span>ATR</span>
           <button data-f="min_tp1_atr" data-d="0.5">+</button></div></div>
-        <div class="set-hint">AI 给的 TP1 不到这么多 ATR，程序打回让它重挑，最多 ${CFG.min_tp1_retry} 次。</div>
+        <div class="set-hint">AI 给的 TP1 不到这么多 ATR，程序打回让它重挑，最多 ${CFG.min_tp1_retry} 次。<span id="hintTp1Pts" class="pts"></span></div>
         <div class="set-row"><label>区间宽度</label>
           <div class="stepper"><button data-f="atr_mult" data-d="-0.25">−</button>
           <b id="vAtr">${CFG.atr_mult}</b><span>ATR</span>
           <button data-f="atr_mult" data-d="0.25">+</button></div></div>
-        <div class="set-hint">支撑/阻力各上下加减这么多 ATR 形成区间带。</div>
+        <div class="set-hint">支撑/阻力各上下加减这么多 ATR 形成区间带。<span id="hintZonePts" class="pts"></span></div>
         <div class="set-row"><label>每侧发卡</label>
           <div class="stepper"><button data-f="cards_per_side" data-d="-5">−</button>
           <b id="vCards">${CFG.cards_per_side}</b><span>张</span>
