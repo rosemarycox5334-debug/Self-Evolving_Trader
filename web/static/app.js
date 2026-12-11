@@ -868,7 +868,7 @@
         <div class="set-row"><label>API URL</label>
           <input class="txt w" id="setBase" placeholder="https://.../v1" value="${esc(CFG.model ? CFG.model.base : "")}"></div>
         <div class="set-row"><label>模型名</label>
-          <input class="txt w" id="setModel" placeholder="deepseek/deepseek-v4.1-flash" value="${esc(CFG.model ? CFG.model.model : "")}"></div>
+          <input class="txt w" id="setModel" placeholder="填写接口支持的型号" value="${esc(CFG.model ? CFG.model.model : "")}"></div>
         <div class="set-row"><label>API Key</label>
           <input class="txt w" id="setKey" type="password" autocomplete="off"
                  placeholder="${CFG.model && CFG.model.has_key ? esc(CFG.model.key_mask) + "（留空=不改）" : "填入你的 Key"}"></div>
@@ -877,7 +877,7 @@
           <span class="muted small" id="modelMsg" role="status" style="margin-left:auto"></span>
           <button class="icon-btn" id="saveModel">
             <svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg>保存模型</button></div>
-        <div class="set-hint settings-footer">填你自己的 OpenAI 兼容接口。URL 到 /v1 为止，Key 存在本地、不提交；留空用默认网关。改了下一次调用生效。</div></div>
+        <div class="set-hint settings-footer">填写 API 基础地址，不带 /chat/completions；留空使用默认接口。切换地址时请填写对应的 Key。Key 仅保存在本地，保存后下次调用生效。</div></div>
 
       <div class="card experience-cards"><div class="card-h"><span class="card-t">CARDS · 经验卡库</span>
         <button type="button" class="icon-btn" id="refreshCards">刷新</button></div>

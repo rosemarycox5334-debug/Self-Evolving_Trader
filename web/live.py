@@ -156,8 +156,8 @@ class LiveEngine:
         self.ai_task = ""
         self.error = ""
         self.connectivity_failed = False
-        self.orderflow_on = False               # 勾选：用订单流/期权数据辅助判断
-        self.heat_ai_on = False                 # 勾选：把挂单热力图/成交量分布的数字发给 AI
+        self.orderflow_on = True                # 默认开启订单流/期权辅助
+        self.heat_ai_on = True                  # 默认开启热力图/成交量辅助
         self.feishu_webhook_url = ""
         self._restore_settings()                # 读回上次设置页存的值（没有就用默认）
         spot_cache = heat_cache.with_name(".heat_spot_cache.jsonl") if heat_cache else None
@@ -504,8 +504,8 @@ class LiveEngine:
         s = load_settings(self.settings_path)
         if not s:
             return
-        self.orderflow_on = bool(s.get("orderflow", False))
-        self.heat_ai_on = bool(s.get("heat_ai", False))
+        self.orderflow_on = bool(s.get("orderflow", self.orderflow_on))
+        self.heat_ai_on = bool(s.get("heat_ai", self.heat_ai_on))
         url = s.get("feishu_webhook_url")
         if isinstance(url, str) and _FEISHU_URL.fullmatch(url):
             self.feishu_webhook_url = url

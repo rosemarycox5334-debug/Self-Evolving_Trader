@@ -89,7 +89,7 @@ episodes/       回测局 97 个；episodes_live/ 实盘局（目前 0 个，端
 - K 线：`D:\MT5_K线数据\XAUUSD_M15.parquet`、`..._H1.parquet`（到 2026-09；`time` 秒级 Unix）
 - tick：`D:\MT5_tick数据\tickmonths\XAUUSD_YYYYMM.parquet`（`ms` 毫秒级；`bid_p`/`ask_p` 为价格×100）
 
-密钥读取顺序：设置页 > 环境变量 `CC_KEY` > `D:\cl\commandcode_key.txt`。**不要读密钥文件内容，不要提交。**
+默认使用 DeepSeek 官方 API。API Key 可在设置页填写，或为官方接口设置 `DEEPSEEK_API_KEY` 环境变量；切换 API URL 时请填写对应接口的 Key。**不要提交密钥。**
 
 ## 实战看盘
 

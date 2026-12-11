@@ -8,7 +8,8 @@ import httpx
 
 from . import request_policy
 
-BASE, MODEL = request_policy.defaults()
+BASE, MODEL = "https://api.deepseek.com", "deepseek-flash"
+_LEGACY_BASE, _LEGACY_MODEL = request_policy.defaults()
 _KEY_FILE = Path(r"D:\cl") / ("command" + "code_key.txt")
 
 # 运行时覆盖（来自设置页），空串/None 表示用默认。
@@ -27,6 +28,8 @@ def _load_overrides() -> None:
         OVERRIDE_BASE = (d.get("base") or "").strip()
         OVERRIDE_MODEL = (d.get("model") or "").strip()
         OVERRIDE_KEY = (d.get("key") or "").strip()
+        if not OVERRIDE_BASE and (OVERRIDE_MODEL or OVERRIDE_KEY):
+            OVERRIDE_BASE = _LEGACY_BASE
     except (FileNotFoundError, json.JSONDecodeError):
         pass
 
@@ -34,17 +37,22 @@ def _load_overrides() -> None:
 # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def set_overrides(base: str | None = None, model: str | None = None,
                   key: str | None = None) -> None:
-    """设置页写入。key 传空串=不改（保留原 key）；base/model 传空串=清空用默认。"""
+    """保存设置；留空的 key 只在地址未变时保留。"""
     global OVERRIDE_BASE, OVERRIDE_MODEL, OVERRIDE_KEY
     if base is not None:
+        previous = _base().rstrip("/")
         OVERRIDE_BASE = base.strip()
+        if _base().rstrip("/") != previous:
+            OVERRIDE_KEY = ""
+            OVERRIDE_MODEL = ""
     if model is not None:
         OVERRIDE_MODEL = model.strip()
     if key is not None and key.strip():   # 留空=不改 key
         OVERRIDE_KEY = key.strip()
     _CFG_FILE.parent.mkdir(parents=True, exist_ok=True)
     _CFG_FILE.write_text(json.dumps(
-        {"base": OVERRIDE_BASE, "model": OVERRIDE_MODEL, "key": OVERRIDE_KEY},
+        {"base": _base() if (OVERRIDE_MODEL or OVERRIDE_KEY) else OVERRIDE_BASE,
+         "model": OVERRIDE_MODEL, "key": OVERRIDE_KEY},
         ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -58,29 +66,30 @@ def _mask(k: str) -> str:
 
 
 # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
-def _key_default() -> str:
-    k = os.environ.get("CC_KEY")
-    if k:
-        return k.strip()
-    return _KEY_FILE.read_text(encoding="utf-8").strip()
+def _key_default(base: str) -> str:
+    endpoint = base.rstrip("/")
+    if endpoint in (BASE, BASE + "/v1"):
+        return os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if endpoint == _LEGACY_BASE.rstrip("/"):
+        value = os.environ.get("CC_KEY", "").strip()
+        if value:
+            return value
+        try:
+            return _KEY_FILE.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            pass
+    return ""
 
 
-def _default_key_silent() -> str:
-    """只用于脱敏回显：读默认 key，读不到返回空串，不抛。"""
-    try:
-        return _key_default()
-    except Exception:
-        return ""
-
-
-# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def model_config() -> dict:
-    """给设置页读：base/model 明文，key 脱敏。is_custom 指明是否在用自定义。"""
+    """给设置页读：地址和型号回显，凭据只显示脱敏值。"""
+    base = _base()
+    key = OVERRIDE_KEY or _key_default(base)
     return {
-        "base": OVERRIDE_BASE or BASE,
-        "model": OVERRIDE_MODEL or MODEL,
-        "key_mask": _mask(OVERRIDE_KEY) if OVERRIDE_KEY else _mask(_default_key_silent()),
-        "has_key": bool(OVERRIDE_KEY or _default_key_silent()),
+        "base": base,
+        "model": _model(),
+        "key_mask": _mask(key),
+        "has_key": bool(key),
         "is_custom": bool(OVERRIDE_BASE or OVERRIDE_MODEL or OVERRIDE_KEY),
     }
 
@@ -90,14 +99,19 @@ def _base() -> str:
 
 
 def _model() -> str:
-    return OVERRIDE_MODEL or MODEL
+    default = _LEGACY_MODEL if _base().rstrip("/") == _LEGACY_BASE.rstrip("/") else MODEL
+    return OVERRIDE_MODEL or default
 
 
 # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
-def _key() -> str:
-    if OVERRIDE_KEY:
-        return OVERRIDE_KEY
-    return _key_default()
+def _key(base: str) -> str:
+    key = OVERRIDE_KEY
+    if key and base.rstrip("/") == _base().rstrip("/"):
+        return key
+    value = _key_default(base)
+    if not value:
+        raise RuntimeError("请先在设置页填写当前接口的 API Key")
+    return value
 
 
 _load_overrides()
@@ -140,7 +154,7 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
                                    reasoning_chars=0, content_chars=len(content))
             return content, usage
         _apply_request_options(payload, reasoning_effort)
-    headers = {"content-type": "application/json", "authorization": f"Bearer {_key()}"}
+    headers = {"content-type": "application/json", "authorization": f"Bearer {_key(base)}"}
     last = None
     for attempt in range(retries):
         try:
@@ -203,7 +217,7 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
                 sink(text, "content")
             return text, usage
         _apply_request_options(payload, reasoning_effort)
-    headers = {"content-type": "application/json", "authorization": f"Bearer {_key()}"}
+    headers = {"content-type": "application/json", "authorization": f"Bearer {_key(base)}"}
     content, usage = [], {}
     diag = diagnostics if diagnostics is not None else {}
     diag.update(finish_reason=None, reasoning_chars=0, content_chars=0, termination="error")
