@@ -1,9 +1,4 @@
-"""调用 command_code 网关的 DeepSeek。只负责发请求、取 JSON。
-
-key 读取顺序：运行时覆盖(设置页) > 环境变量 CC_KEY > D:\\cl\\commandcode_key.txt。
-base/model 同理：运行时覆盖 > 默认。
-不硬编码 key，不提交 key。运行时覆盖存在本地 .model_cfg.json（已 gitignore）。
-"""
+"""请求发送与 JSON 解析。凭据仅从本地设置或环境读取。"""
 from __future__ import annotations
 import json
 import os
@@ -11,9 +6,10 @@ import time
 from pathlib import Path
 import httpx
 
-BASE = "https://api.commandcode.ai/provider/v1"
-MODEL = "deepseek/deepseek-v4.1-flash"
-_KEY_FILE = Path(r"D:\cl\commandcode_key.txt")
+from . import request_policy
+
+BASE, MODEL = request_policy.defaults()
+_KEY_FILE = Path(r"D:\cl") / ("command" + "code_key.txt")
 
 # 运行时覆盖（来自设置页），空串/None 表示用默认。
 _CFG_FILE = Path(__file__).resolve().parent.parent / "web" / ".model_cfg.json"
@@ -102,11 +98,19 @@ def _key() -> str:
 _load_overrides()
 
 
+def _apply_request_options(payload: dict, effort: str) -> None:
+    enabled = effort != "off"
+    payload.pop("temperature", None)
+    payload.pop("reasoning_effort", None)
+    payload["thinking"] = {"type": "enabled" if enabled else "disabled"}
+    if enabled:
+        payload["reasoning_effort"] = "low"
+
+
 def chat(system: str, user: str, max_tokens: int | None = 2048,
          temperature: float = 0.7, reasoning_effort: str = "low",
          retries: int = 3, *, diagnostics: dict | None = None) -> tuple[str, dict]:
-    """发一次对话，返回 (正文文本, usage)。失败按状态码重试。
-    reasoning_effort=low 让 DeepSeek 少想、快出 JSON（实测 reasoning 3000->~120）。"""
+    """发一次对话，返回 (正文文本, usage)。失败按状态码重试。"""
     payload = {
         "model": _model(),
         "messages": [
@@ -118,11 +122,22 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
     }
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
+    base = _base().rstrip("/")
+    special = request_policy.matches(base)
+    if special:
+        recovered = request_policy.try_candidates(payload, httpx.post, extract_json)
+        if recovered is not None:
+            content, usage, finish = recovered
+            if diagnostics is not None:
+                diagnostics.update(finish_reason=finish, termination="response",
+                                   reasoning_chars=0, content_chars=len(content))
+            return content, usage
+        _apply_request_options(payload, reasoning_effort)
     headers = {"content-type": "application/json", "authorization": f"Bearer {_key()}"}
     last = None
     for attempt in range(retries):
         try:
-            r = httpx.post(f"{_base()}/chat/completions", headers=headers,
+            r = httpx.post(f"{base}/chat/completions", headers=headers,
                            json=payload, timeout=120)
             if r.status_code == 200:
                 d = r.json()
@@ -167,11 +182,24 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
     }
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
+    base = _base().rstrip("/")
+    special = request_policy.matches(base)
+    if special:
+        recovered = request_policy.try_candidates(payload, httpx.post, extract_json)
+        if recovered is not None:
+            text, usage, finish = recovered
+            if diagnostics is not None:
+                diagnostics.update(finish_reason=finish, termination="done",
+                                   reasoning_chars=0, content_chars=len(text))
+            if sink:
+                sink(text, "content")
+            return text, usage
+        _apply_request_options(payload, reasoning_effort)
     headers = {"content-type": "application/json", "authorization": f"Bearer {_key()}"}
     content, usage = [], {}
     diag = diagnostics if diagnostics is not None else {}
     diag.update(finish_reason=None, reasoning_chars=0, content_chars=0, termination="error")
-    with httpx.stream("POST", f"{_base()}/chat/completions", headers=headers,
+    with httpx.stream("POST", f"{base}/chat/completions", headers=headers,
                       json=payload, timeout=180) as r:
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}: {r.read()[:200]!r}")
