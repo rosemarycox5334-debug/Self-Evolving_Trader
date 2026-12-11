@@ -802,6 +802,7 @@
           <p>可以联系作者本人 QQ：<b>564020069</b>，也就是群管理员<b>"远程部署-咨询请付费"</b>。</p>
           <p>赞助 <b class="support-price">66 元</b> 后即可获得作者本人完整经验库：里面有作者从 2000 条经验卡中严选出来的 <b>300 张经验卡</b>（每个市场周期盈利和亏损各 30 张，覆盖了行情的各种情况）。</p>
           <p>经过多次对照实验后发现，在相同行情下，使用了完整经验库的比没使用经验库的<b>胜率高 11%</b>，且<b>盈亏比更高</b>。</p>
+          <p>实测：自己想跑收集到这么多经验卡的话，Token费用远远不止66元。。。</p>
         </div>
       </div>`;
     document.body.appendChild(mask);
@@ -863,6 +864,12 @@
         <div class="set-row"><label>大周期</label><span class="set-val" id="setHigh">${CFG.high_interval}（自动）</span></div>
         <div class="set-hint settings-footer">可选常用品种，也可手动${symbolHint}切换市场设置会结束当前模拟局。点「应用」会额外分析最新已收盘 K 线，仅供查看，不会挂单。</div></div>
 
+      <div class="card experience-cards"><div class="card-h"><span class="card-t">CARDS · 经验卡库</span>
+        <button type="button" class="icon-btn" id="refreshCards">刷新</button></div>
+        <div id="cardsSummary" class="cards-summary" role="status">正在读取经验卡…</div>
+        <button type="button" class="support-btn" id="supportAuthor">支持作者 · 获取完整经验库</button>
+      </div>
+
       <div class="card"><div class="card-h"><span class="card-t">MODEL · 模型</span>
         <span class="muted small">${CFG.model && CFG.model.is_custom ? "自定义" : "默认网关"}</span></div>
         <div class="set-row"><label>API URL</label>
@@ -878,12 +885,6 @@
           <button class="icon-btn" id="saveModel">
             <svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg>保存模型</button></div>
         <div class="set-hint settings-footer">填写 API 基础地址，不带 /chat/completions；留空使用默认接口。切换地址时请填写对应的 Key。Key 仅保存在本地，保存后下次调用生效。</div></div>
-
-      <div class="card experience-cards"><div class="card-h"><span class="card-t">CARDS · 经验卡库</span>
-        <button type="button" class="icon-btn" id="refreshCards">刷新</button></div>
-        <div id="cardsSummary" class="cards-summary" role="status">正在读取经验卡…</div>
-        <button type="button" class="support-btn" id="supportAuthor">支持作者 · 获取完整经验库</button>
-      </div>
 
       <div class="card"><div class="card-h"><span class="card-t">RULES · 规则参数</span></div>
         <div class="settings-item">
