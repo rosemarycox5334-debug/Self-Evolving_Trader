@@ -31,3 +31,6 @@ web/.model_cfg.json
 web/.live_settings.json
 web/.heat_cache.jsonl
 web/*.tmp
+
+# 本地启动脚本（含本机路径，不开源）
+*.bat
