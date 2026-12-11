@@ -577,6 +577,9 @@ class LiveEngine:
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": f"参数错误：{e}"}
         # 模型 base/model/key（key 留空=不改）
+        # 版权与使用限制：本段涉及模型调用及其配置。
+        # 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
+        # 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
         m = body.get("model")
         if isinstance(m, dict) and ("base" in m or "model" in m or "key" in m):
             LLM.set_overrides(base=m.get("base"), model=m.get("model"), key=m.get("key"))

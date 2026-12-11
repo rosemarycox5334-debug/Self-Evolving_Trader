@@ -426,3 +426,27 @@ details.blk pre { margin: 0; padding: 10px; max-height: 420px; overflow: auto; w
 .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(20px); opacity: 0; transition: all .3s; z-index: 20; padding: 8px 16px; border-radius: 10px; font-size: 12.5px; background: rgba(40,14,22,.92); border: 1px solid rgba(255,92,122,.5); color: #ffd0d8; pointer-events: none; }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 .set-hint .pts { display: block; margin-top: 3px; color: var(--accent-3, #5eead4); font: 600 11px var(--mono); }
+
+/* 支持作者按钮 + 弹窗 */
+.support-btn { width: 100%; margin-top: 10px; padding: 10px 14px; border: none; border-radius: 10px;
+  font: 700 13px var(--font, "DM Sans"); letter-spacing: .04em; cursor: pointer;
+  color: #1a1203; background: linear-gradient(90deg, #f5c451, #f0a93a);
+  box-shadow: 0 4px 16px rgba(245,196,81,.25); transition: filter .15s, transform .1s; }
+.support-btn:hover { filter: brightness(1.08); }
+.support-btn:active { transform: translateY(1px); }
+.support-mask { position: fixed; inset: 0; z-index: 9999; display: flex; align-items: center;
+  justify-content: center; background: rgba(3,6,12,.72); backdrop-filter: blur(4px); animation: supFade .18s ease; }
+@keyframes supFade { from { opacity: 0; } }
+.support-dialog { position: relative; width: min(440px, 90vw); border-radius: 16px; padding: 22px 24px 24px;
+  background: linear-gradient(180deg, rgba(20,28,44,.98), rgba(10,14,24,.98));
+  border: 1px solid rgba(245,196,81,.35); box-shadow: 0 20px 60px rgba(0,0,0,.5), 0 0 0 1px rgba(0,0,0,.3); }
+.support-close { position: absolute; top: 10px; right: 12px; width: 28px; height: 28px; border: none;
+  border-radius: 8px; background: rgba(255,255,255,.06); color: #9fb2c6; font-size: 20px; line-height: 1; cursor: pointer; }
+.support-close:hover { background: rgba(255,255,255,.12); color: #fff; }
+.support-title { font: 700 16px var(--display, "Orbitron"), var(--font); letter-spacing: .06em;
+  background: linear-gradient(90deg, #f5c451, #f0a93a); -webkit-background-clip: text; background-clip: text;
+  color: transparent; margin-bottom: 14px; }
+.support-body { font-size: 13.5px; line-height: 1.8; color: #d6e2f0; }
+.support-body p { margin: 0 0 12px; }
+.support-body b { color: #f5c451; font-weight: 700; }
+.support-body .support-price { font-size: 17px; }

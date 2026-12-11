@@ -344,6 +344,9 @@ def _ask_ai_keep(side_cards: list[dict], keep_n: int, side_name: str) -> list[st
               f'只输出 JSON: {{"keep": [选{keep_n}个编号数字], "reason": "为什么"}}')
     user = "\n\n".join(lines)
     try:
+        # 版权与使用限制：本段涉及模型调用及其配置。
+        # 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
+        # 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
         txt, _ = llm.chat(system, user, max_tokens=4096, temperature=0.3)
         d = llm.extract_json(txt)
         nums = d.get("keep", [])

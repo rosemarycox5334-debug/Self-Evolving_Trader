@@ -30,6 +30,9 @@ def _load_overrides() -> None:
         pass
 
 
+# 版权与使用限制：本段涉及模型调用及其配置。
+# 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
+# 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
 def set_overrides(base: str | None = None, model: str | None = None,
                   key: str | None = None) -> None:
     """设置页写入。key 传空串=不改（保留原 key）；base/model 传空串=清空用默认。"""
@@ -55,6 +58,9 @@ def _mask(k: str) -> str:
     return k[:3] + "****" + k[-4:]
 
 
+# 版权与使用限制：本段涉及模型调用及其配置。
+# 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
+# 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
 def _key_default() -> str:
     k = os.environ.get("CC_KEY")
     if k:
@@ -70,6 +76,9 @@ def _default_key_silent() -> str:
         return ""
 
 
+# 版权与使用限制：本段涉及模型调用及其配置。
+# 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
+# 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
 def model_config() -> dict:
     """给设置页读：base/model 明文，key 脱敏。is_custom 指明是否在用自定义。"""
     return {
@@ -98,6 +107,9 @@ def _key() -> str:
 _load_overrides()
 
 
+# 版权与使用限制：本段涉及模型调用及其配置。
+# 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
+# 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
 def _apply_request_options(payload: dict, effort: str) -> None:
     enabled = effort != "off"
     payload.pop("temperature", None)
@@ -107,6 +119,9 @@ def _apply_request_options(payload: dict, effort: str) -> None:
         payload["reasoning_effort"] = "low"
 
 
+# 版权与使用限制：本段涉及模型调用及其配置。
+# 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
+# 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
 def chat(system: str, user: str, max_tokens: int | None = 2048,
          temperature: float = 0.7, reasoning_effort: str = "low",
          retries: int = 3, *, diagnostics: dict | None = None) -> tuple[str, dict]:
@@ -166,6 +181,9 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
 STREAM_SINK = None
 
 
+# 版权与使用限制：本段涉及模型调用及其配置。
+# 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
+# 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
 def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
                 temperature: float = 0.3, reasoning_effort: str = "low",
                 on_piece=None, *, diagnostics: dict | None = None) -> tuple[str, dict]:
@@ -236,6 +254,9 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
     return "".join(content), usage
 
 
+# 版权与使用限制：本段涉及模型调用及其配置。
+# 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
+# 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
 def extract_json(text: str) -> dict:
     """从可能混有思考的正文里截第一个 { 到最后一个 }，解析为 dict。
     容忍末尾被 max_tokens 截断：尝试补齐引号/括号再解析。"""

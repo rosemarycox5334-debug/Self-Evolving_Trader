@@ -784,7 +784,30 @@
       }
     };
     $("refreshCards").onclick = load;
+    const supportBtn = $("supportAuthor");
+    if (supportBtn) supportBtn.onclick = showSupportDialog;
     load();
+  }
+
+  function showSupportDialog() {
+    document.getElementById("supportMask")?.remove();
+    const mask = document.createElement("div");
+    mask.id = "supportMask";
+    mask.className = "support-mask";
+    mask.innerHTML = `
+      <div class="support-dialog">
+        <button type="button" class="support-close" aria-label="关闭">×</button>
+        <div class="support-title">支持作者 · 获取完整经验库</div>
+        <div class="support-body">
+          <p>可以联系作者本人 QQ：<b>564020069</b>，也就是群管理员<b>"远程部署-咨询请付费"</b>。</p>
+          <p>赞助 <b class="support-price">66 元</b> 后即可获得作者本人完整经验库：里面有作者从 2000 条经验卡中严选出来的 <b>300 张经验卡</b>（每个市场周期盈利和亏损各 30 张，覆盖了行情的各种情况）。</p>
+          <p>经过多次对照实验后发现，在相同行情下，使用了完整经验库的比没使用经验库的<b>胜率高 11%</b>，且<b>盈亏比更高</b>。</p>
+        </div>
+      </div>`;
+    document.body.appendChild(mask);
+    const close = () => mask.remove();
+    mask.addEventListener("click", e => { if (e.target === mask) close(); });
+    mask.querySelector(".support-close").onclick = close;
   }
 
   async function loadSettings(config) {
@@ -850,7 +873,7 @@
           <input class="txt w" id="setKey" type="password" autocomplete="off"
                  placeholder="${CFG.model && CFG.model.has_key ? esc(CFG.model.key_mask) + "（留空=不改）" : "填入你的 Key"}"></div>
         <div class="set-row settings-actions" style="flex-wrap:wrap;gap:8px">
-          <button type="button" class="icon-btn" id="openTokenGuide" aria-haspopup="dialog">获取无限分析 Token 方法</button>
+          <button type="button" class="icon-btn" id="openTokenGuide" aria-haspopup="dialog">获取无限分析白嫖Token功能</button>
           <span class="muted small" id="modelMsg" role="status" style="margin-left:auto"></span>
           <button class="icon-btn" id="saveModel">
             <svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg>保存模型</button></div>
@@ -859,6 +882,7 @@
       <div class="card experience-cards"><div class="card-h"><span class="card-t">CARDS · 经验卡库</span>
         <button type="button" class="icon-btn" id="refreshCards">刷新</button></div>
         <div id="cardsSummary" class="cards-summary" role="status">正在读取经验卡…</div>
+        <button type="button" class="support-btn" id="supportAuthor">支持作者 · 获取完整经验库</button>
       </div>
 
       <div class="card"><div class="card-h"><span class="card-t">RULES · 规则参数</span></div>

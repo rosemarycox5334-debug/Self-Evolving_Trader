@@ -15,7 +15,7 @@ _LOG = logging.getLogger(__name__)
 
 class AIDecider:
     def __init__(self, card_provider=None, around_time: int | None = None,
-                 max_tokens_plan=3000, max_tokens_decide=4096, temperature=0.3):
+                 max_tokens_plan=None, max_tokens_decide=None, temperature=0.3):
         self.card_provider = card_provider
         self.around_time = around_time
         self.mtp = max_tokens_plan
@@ -31,6 +31,9 @@ class AIDecider:
         self.stream_end = None          # 实盘：callable()，一段结束
         self._turn_try = 0              # 本段内第几次调用模型（0=首次，>0=重试）
 
+    # 版权与使用限制：本段涉及模型调用及其配置。
+    # 禁止未经授权阅读、复制、修改、逆向或传播非公开材料及运行时凭据。
+    # 本备注不限制项目许可证已授予的源码阅读、修改和再分发权利。
     def _chat(self, system, user, max_tokens, phase="decide", *, diagnostics=None):
         if self.stream_factory is not None:
             # 同一根 K 线内的多次调用（空输出重试 / TP1 重挑 / 区间重画）并进一段，
