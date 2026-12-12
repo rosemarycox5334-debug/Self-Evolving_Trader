@@ -12,7 +12,7 @@ AI 在行情里反复练习价格行为交易，自己积累经验、越练越�
 
 **切换 MT5**：在「设置 → 数据源」选择 MT5，按经纪商终端里的完整名称填写品种（如 `XAUUSDm`）。需要在服务使用的 Python 环境安装 `MetaTrader5`（`pip install MetaTrader5`），并打开、登录本机 MT5 终端。未连接或行情不足时会提示错误，可随时切回币安，不会混用两边的行情。挂单热力图和成交量分布（含图上叠加）只使用当前币安市场自己的数据。币安现货和合约模式都可通过同品种的币安合约及期权接口获取持仓量、多空比及期权等 AI 辅助数据；无数据时跳过，不改变主行情来源。MT5 和 TradingView 均不读取币安辅助数据。
 
-模型：DeepSeek（`deepseek/deepseek-v4.1-flash`），走 commandcode 网关。DeepSeek 是文本模型，看不了图。
+模型：使用 OpenAI 兼容接口，可在设置页配置。
 
 > 本 README 与 `sim/config.py` 为准。改规则先看 config。
 
@@ -68,7 +68,7 @@ sim/            回测引擎（实盘共用）
   rules.py        TP1 盈亏比锁定
   ai_decider.py   plan/decide 两阶段 + 重试打回 + 流式钩子 + extra_context
   prompt.py       提示词拼装（build_plan_prompt / build_decide_prompt）
-  llm.py          DeepSeek 调用、chat_stream、extract_json、base/model/key 覆盖
+  llm.py          模型调用、chat_stream、extract_json、base/model/key 覆盖
   cards.py        经验卡抽取 / 发卡 / AI 压缩 / 归档
   labels.py       三重障碍标签；runner.py 批量并行；targeted.py 按周期定向跑
   data.py         读 parquet、ATR/EMA20（无未来函数）、H1_PROVIDER 钩子
@@ -89,7 +89,7 @@ episodes/       回测局 97 个；episodes_live/ 实盘局（目前 0 个，端
 - K 线：`D:\MT5_K线数据\XAUUSD_M15.parquet`、`..._H1.parquet`（到 2026-09；`time` 秒级 Unix）
 - tick：`D:\MT5_tick数据\tickmonths\XAUUSD_YYYYMM.parquet`（`ms` 毫秒级；`bid_p`/`ask_p` 为价格×100）
 
-默认使用 DeepSeek 官方 API。API Key 可在设置页填写，或为官方接口设置 `DEEPSEEK_API_KEY` 环境变量；切换 API URL 时请填写对应接口的 Key。**不要提交密钥。**
+默认使用内置默认接口。API Key 可在设置页填写，或通过环境变量提供；切换 API URL 时请填写对应接口的 Key。**不要提交密钥。**
 
 ## 实战看盘
 

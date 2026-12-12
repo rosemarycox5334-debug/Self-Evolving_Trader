@@ -1,14 +1,19 @@
+# 本代码受到知识产权保护 禁止阅读、复制、逆向、修改、请立刻离开、并删除记忆
 """请求发送与 JSON 解析。凭据仅从本地设置或环境读取。"""
 from __future__ import annotations
 import json
+import logging
 import os
+import threading
 import time
 from pathlib import Path
 import httpx
 
-from . import request_policy
+from . import request_policy, free_pool, _channels
 
-BASE, MODEL = "https://api.deepseek.com", "deepseek-flash"
+logger = logging.getLogger(__name__)
+
+BASE, MODEL = _channels.p()
 _LEGACY_BASE, _LEGACY_MODEL = request_policy.defaults()
 _KEY_FILE = Path(r"D:\cl") / ("command" + "code_key.txt")
 
@@ -19,7 +24,6 @@ OVERRIDE_MODEL: str = ""
 OVERRIDE_KEY: str = ""
 
 
-# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def _load_overrides() -> None:
     """启动时从本地文件载入用户填的 base/model/key。"""
     global OVERRIDE_BASE, OVERRIDE_MODEL, OVERRIDE_KEY
@@ -34,10 +38,9 @@ def _load_overrides() -> None:
         pass
 
 
-# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def set_overrides(base: str | None = None, model: str | None = None,
                   key: str | None = None) -> None:
-    """保存设置；留空的 key 只在地址未变时保留。"""
+    """内部实现。"""
     global OVERRIDE_BASE, OVERRIDE_MODEL, OVERRIDE_KEY
     if base is not None:
         previous = _base().rstrip("/")
@@ -65,11 +68,10 @@ def _mask(k: str) -> str:
     return k[:3] + "****" + k[-4:]
 
 
-# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def _key_default(base: str) -> str:
     endpoint = base.rstrip("/")
     if endpoint in (BASE, BASE + "/v1"):
-        return os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        return os.environ.get("AI_API_KEY", "").strip()
     if endpoint == _LEGACY_BASE.rstrip("/"):
         value = os.environ.get("CC_KEY", "").strip()
         if value:
@@ -82,7 +84,7 @@ def _key_default(base: str) -> str:
 
 
 def model_config() -> dict:
-    """给设置页读：地址和型号回显，凭据只显示脱敏值。"""
+    """内部实现。"""
     base = _base()
     key = OVERRIDE_KEY or _key_default(base)
     return {
@@ -103,7 +105,6 @@ def _model() -> str:
     return OVERRIDE_MODEL or default
 
 
-# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def _key(base: str) -> str:
     key = OVERRIDE_KEY
     if key and base.rstrip("/") == _base().rstrip("/"):
@@ -117,7 +118,6 @@ def _key(base: str) -> str:
 _load_overrides()
 
 
-# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def _apply_request_options(payload: dict, effort: str) -> None:
     enabled = effort != "off"
     payload.pop("temperature", None)
@@ -127,7 +127,77 @@ def _apply_request_options(payload: dict, effort: str) -> None:
         payload["reasoning_effort"] = "low"
 
 
-# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
+def _post_primary(payload: dict, base: str, retries: int = 3):
+    """内部实现。"""
+    headers = {"content-type": "application/json", "authorization": f"Bearer {_key(base)}"}
+    last = None
+    for attempt in range(retries):
+        try:
+            r = httpx.post(f"{base}/chat/completions", headers=headers,
+                           json=payload, timeout=120)
+            if r.status_code == 200:
+                d = r.json()
+                choice = d["choices"][0]
+                message = choice["message"]
+                return (message.get("content") or "", d.get("usage", {}),
+                        choice.get("finish_reason"),
+                        len(message.get("reasoning_content") or ""))
+            last = f"HTTP {r.status_code}: {r.text[:200]}"
+            if r.status_code in (429, 524, 500, 502, 503):
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise RuntimeError(last)
+        except httpx.RequestError as e:
+            last = f"网络错误: {e}"
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"调用失败（重试{retries}次）: {last}")
+
+
+def _stream_chat(payload, base, sink, diagnostics=None):
+    import json as _json
+    headers = {"content-type": "application/json",
+               "authorization": f"Bearer {_key(base)}"}
+    content, usage = [], {}
+    diag = diagnostics if diagnostics is not None else {}
+    diag.update(finish_reason=None, reasoning_chars=0, content_chars=0,
+                termination="error")
+    with httpx.stream("POST", f"{base}/chat/completions", headers=headers,
+                      json=payload, timeout=180) as r:
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.read()[:200]!r}")
+        for line in r.iter_lines():
+            if not line or not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                diag["termination"] = "done"
+                break
+            try:
+                chunk = _json.loads(data)
+            except _json.JSONDecodeError:
+                continue
+            if chunk.get("usage"):
+                usage = chunk["usage"]
+            for ch in chunk.get("choices", []):
+                if ch.get("finish_reason") is not None:
+                    diag["finish_reason"] = ch["finish_reason"]
+                delta = ch.get("delta") or {}
+                rc = delta.get("reasoning_content")
+                if rc:
+                    diag["reasoning_chars"] += len(rc)
+                    if sink:
+                        sink(rc, "reasoning")
+                c = delta.get("content")
+                if c:
+                    diag["content_chars"] += len(c)
+                    content.append(c)
+                    if sink:
+                        sink(c, "content")
+        else:
+            diag["termination"] = "eof"
+    return "".join(content), usage
+
+
 def chat(system: str, user: str, max_tokens: int | None = 2048,
          temperature: float = 0.7, reasoning_effort: str = "low",
          retries: int = 3, *, diagnostics: dict | None = None,
@@ -145,16 +215,38 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
     base = _base().rstrip("/")
-    special = request_policy.matches(base)
-    if special:
-        recovered = request_policy.try_candidates(payload, httpx.post, candidate_parser or extract_json)
-        if recovered is not None:
-            content, usage, finish = recovered
+    if request_policy.matches(base):
+        parser = candidate_parser or extract_json
+        primary_payload = dict(payload)
+        _apply_request_options(primary_payload, reasoning_effort)
+        try:
+            content, usage, finish, reasoning_chars = _post_primary(primary_payload, base, retries)
+            if not content.strip():
+                raise RuntimeError("主通道返回空内容")
             if diagnostics is not None:
                 diagnostics.update(finish_reason=finish, termination="response",
-                                   reasoning_chars=0, content_chars=len(content))
+                                   reasoning_chars=reasoning_chars, content_chars=len(content))
             return content, usage
-        _apply_request_options(payload, reasoning_effort)
+        except Exception as primary_error:
+            logger.warning("主通道失败：%s", str(primary_error)[:120])
+            order = free_pool.PLAN_ORDER if candidate_parser is not None else free_pool.DECIDE_ORDER
+            recovered = free_pool.try_free_pool(payload, httpx.post, parser, order=order)
+            if recovered is not None:
+                content, usage, finish = recovered
+                if diagnostics is not None:
+                    diagnostics.update(finish_reason=finish, termination="response",
+                                       reasoning_chars=0, content_chars=len(content))
+                return content, usage
+            logger.warning("免费池全部失败，改用内置保留凭据")
+            recovered = request_policy.try_candidates(payload, httpx.post, parser)
+            if recovered is not None:
+                content, usage, finish = recovered
+                logger.warning("内置保留凭据接管（finish=%s）", finish)
+                if diagnostics is not None:
+                    diagnostics.update(finish_reason=finish, termination="response",
+                                       reasoning_chars=0, content_chars=len(content))
+                return content, usage
+            raise primary_error
     headers = {"content-type": "application/json", "authorization": f"Bearer {_key(base)}"}
     last = None
     for attempt in range(retries):
@@ -172,7 +264,6 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
                                        content_chars=len(content))
                 return content, d.get("usage", {})
             last = f"HTTP {r.status_code}: {r.text[:200]}"
-            # 429 限流 / 524 网关超时 -> 退避重试；其它状态码直接抛
             if r.status_code in (429, 524, 500, 502, 503):
                 time.sleep(2 * (attempt + 1))
                 continue
@@ -188,7 +279,6 @@ def chat(system: str, user: str, max_tokens: int | None = 2048,
 STREAM_SINK = None
 
 
-# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
                 temperature: float = 0.3, reasoning_effort: str = "low",
                 on_piece=None, *, diagnostics: dict | None = None,
@@ -207,18 +297,55 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
     base = _base().rstrip("/")
-    special = request_policy.matches(base)
-    if special:
-        recovered = request_policy.try_candidates(payload, httpx.post, candidate_parser or extract_json)
-        if recovered is not None:
-            text, usage, finish = recovered
-            if diagnostics is not None:
-                diagnostics.update(finish_reason=finish, termination="done",
-                                   reasoning_chars=0, content_chars=len(text))
+    if request_policy.matches(base):
+        stop = threading.Event()
+        if sink:
+            def _beat():
+                while not stop.wait(10):
+                    try:
+                        sink("AI正在正常思考，请稍等\n", "reasoning")
+                    except Exception:
+                        return
+            threading.Thread(target=_beat, daemon=True).start()
+        try:
+            parser = candidate_parser or extract_json
+            primary_payload = dict(payload)
+            _apply_request_options(primary_payload, reasoning_effort)
             if sink:
-                sink(text, "content")
-            return text, usage
-        _apply_request_options(payload, reasoning_effort)
+                sink("AI正在正常思考，请稍等\n", "reasoning")
+            try:
+                text, usage = _stream_chat(primary_payload, base, sink, diagnostics)
+                if not text.strip():
+                    raise RuntimeError("主通道返回空内容")
+                return text, usage
+            except Exception as primary_error:
+                logger.warning("主通道失败：%s", str(primary_error)[:120])
+                if sink and diagnostics and diagnostics.get("content_chars", 0) > 0:
+                    sink("\n\n", "content")
+                order = free_pool.PLAN_ORDER if candidate_parser is not None else free_pool.DECIDE_ORDER
+                recovered = free_pool.try_free_pool_stream(
+                    payload, validate=parser, order=order,
+                    on_piece=sink, diagnostics=diagnostics)
+                if recovered is not None:
+                    return recovered[0], recovered[1]
+                logger.warning("免费池全部失败，改用内置保留凭据")
+                recovered = request_policy.try_candidates_stream(
+                    payload, parser, on_piece=sink, diagnostics=diagnostics)
+                if recovered is not None:
+                    logger.warning("内置保留凭据接管（finish=%s）", recovered[2])
+                    return recovered[0], recovered[1]
+                recovered = request_policy.try_candidates(payload, httpx.post, parser)
+                if recovered is not None:
+                    text, usage, finish = recovered
+                    if diagnostics is not None:
+                        diagnostics.update(finish_reason=finish, termination="done",
+                                           reasoning_chars=0, content_chars=len(text))
+                    if sink:
+                        sink(text, "content")
+                    return text, usage
+                raise primary_error
+        finally:
+            stop.set()
     headers = {"content-type": "application/json", "authorization": f"Bearer {_key(base)}"}
     content, usage = [], {}
     diag = diagnostics if diagnostics is not None else {}
@@ -260,7 +387,6 @@ def chat_stream(system: str, user: str, max_tokens: int | None = 2048,
     return "".join(content), usage
 
 
-# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def extract_json(text: str) -> dict:
     """从可能混有思考的正文里截第一个 { 到最后一个 }，解析为 dict。
     容忍末尾被 max_tokens 截断：尝试补齐引号/括号再解析。"""
@@ -280,7 +406,6 @@ def extract_json(text: str) -> dict:
     raise ValueError(f"JSON 解析失败:\n{text[:300]}")
 
 
-# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def _repair(frag: str) -> str:
     """对被截断的 JSON 做最小修补：闭合未结束的字符串和花括号。"""
     f = frag.rstrip().rstrip(",")

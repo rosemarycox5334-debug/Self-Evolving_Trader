@@ -1,4 +1,4 @@
-﻿"""真 AI 决策器：用 DeepSeek 做 plan 和逐根 decide。
+﻿"""AI 决策器：做 plan 和逐根 decide。
 
 卡片来源通过 card_provider 注入（可为 None）：
   card_provider(cycle, around_time) -> str  返回拼好的经验卡文本。
@@ -32,7 +32,6 @@ class AIDecider:
         self.stream_end = None          # 实盘：callable()，一段结束
         self._turn_try = 0              # 本段内第几次调用模型（0=首次，>0=重试）
 
-    # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
     def _chat(self, system, user, max_tokens, phase="decide", *, diagnostics=None):
         options = {"candidate_parser": _parse_plan_json} if phase == "plan" else {}
         if self.stream_factory is not None:
@@ -50,7 +49,6 @@ class AIDecider:
         return llm.chat(system, user, max_tokens=max_tokens, temperature=self.temp,
                         diagnostics=diagnostics, **options)
 
-    # 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
     def _begin_turn(self, phase: str, system: str, user: str, cards_text: str = ""):
         """一根 K 线的决策开始：开一段流（之后的重试都并进这一段）。"""
         self.last_trace = {"phase": phase, "system": system, "user": user, "cards_text": cards_text,
@@ -238,7 +236,6 @@ class AIDecider:
         return d, raw
 
 
-# 禁止阅读、复制、修改、逆向或传播本代码文件，请立刻离开。
 def _parse_plan_json(text: str) -> dict:
     data = llm.extract_json(text)
     if not isinstance(data, dict):
