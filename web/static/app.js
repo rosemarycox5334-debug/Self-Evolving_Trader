@@ -58,13 +58,26 @@
                                       lastValueVisible: false });
   let subMode = localStorage.getItem("subMode") === "htf" ? "htf" : "vol";
   let lastH1Len = 0, baseTagTxt = "", highTagTxt = "";
+  let lastM15Bars = [], lastH1Bars = [], lastForming = null, lastFormingH1 = null;
   const volBar = b => ({ time: b.time, value: b.vol ?? b.tick_volume ?? 0,
                          color: b.close >= b.open ? "rgba(46,230,182,0.55)" : "rgba(255,92,122,0.55)" });
+
+  // 副图只放当前模式那一路数据：两路混在同一张图会撑出不同的时间轴点集，柱子就和主图错位。
+  function renderSubBars() {
+    const vol = subMode === "vol";
+    const m15bars = lastForming ? lastM15Bars.concat([lastForming]) : lastM15Bars;
+    const h1bars = lastFormingH1 ? lastH1Bars.concat([lastFormingH1]) : lastH1Bars;
+    h1v.setData(vol ? m15bars.map(volBar) : []);
+    h1c.setData(vol ? [] : h1bars.map(b => ({ time: b.time, open: b.open, high: b.high,
+                                              low: b.low, close: b.close })));
+    h1e.setData(vol ? [] : h1bars.filter(b => b.ema20 != null).map(b => ({ time: b.time, value: b.ema20 })));
+  }
 
   function applySubMode() {
     const vol = subMode === "vol";
     h1c.applyOptions({ visible: !vol }); h1e.applyOptions({ visible: !vol });
     h1v.applyOptions({ visible: vol });
+    renderSubBars();
     $("h1Title").textContent = vol ? "成交量" : "大方向";
     $("highTag").textContent = vol ? baseTagTxt : highTagTxt;
     const r = vol ? m15.timeScale().getVisibleLogicalRange()
@@ -99,10 +112,10 @@
       m15e.setData(d.m15.filter(b => b.ema20 != null).map(b => ({ time: b.time, value: b.ema20 })));
       lastM15Len = m.length; lastM15T = lastT;
       barTimes = new Set(m.map(b => b.time));
-      h1c.setData(d.h1.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close })));
-      h1e.setData(d.h1.filter(b => b.ema20 != null).map(b => ({ time: b.time, value: b.ema20 })));
-      h1v.setData(d.m15.map(volBar));
       lastH1Len = d.h1.length;
+      lastM15Bars = d.m15; lastH1Bars = d.h1;
+      lastForming = d.forming || null; lastFormingH1 = d.forming_h1 || null;
+      renderSubBars();
       if (firstLoad) {
         m15.timeScale().setVisibleLogicalRange({ from: m.length - 150, to: m.length + 14 });
         h1.timeScale().setVisibleLogicalRange(subMode === "vol"
@@ -113,16 +126,21 @@
     }
     if (d.forming) {
       m15c.update(d.forming); barTimes.add(d.forming.time);
-      h1v.update(volBar(d.forming));            // 正在走的这根也显示成交量
+      lastForming = d.forming;
+      if (subMode === "vol") h1v.update(volBar(d.forming));   // 正在走的这根也显示成交量
     }
     lastBarT = Math.max(lastM15T, d.forming ? d.forming.time : 0);
-    if (d.forming_h1) h1c.update(d.forming_h1);
+    if (d.forming_h1) {
+      lastFormingH1 = d.forming_h1;
+      if (subMode === "htf") h1c.update(d.forming_h1);
+    }
   }
 
   function startMarket(key) {
     lastMarket = key;
     firstLoad = true;
     lastM15Len = lastM15T = lastH1Len = lastBarT = 0;
+    lastM15Bars = []; lastH1Bars = []; lastForming = null; lastFormingH1 = null;
     barTimes.clear();
     setPriceLines({});
     setEvents({});
