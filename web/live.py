@@ -405,7 +405,8 @@ class LiveEngine:
             return 1
         if self._preview_requested:
             self._preview_requested = False
-            self._analyze_latest_close()
+            if self.runner is None or self.runner.phase != "skipping":
+                self._analyze_latest_close()
             return 0
         if self.paused:
             return 1
@@ -440,6 +441,8 @@ class LiveEngine:
 
     def _analyze_latest_close(self):
         """手动快照只供查看，不推进模拟局，也不创建挂单或发通知。"""
+        if self.runner is not None and self.runner.phase == "skipping":
+            return
         if self.ai is None or self.runner is None:
             self._new_episode()
         with self.lock:
