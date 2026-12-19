@@ -12,8 +12,8 @@ from pathlib import Path
 from sim import config as C
 from . import live, live_checkpoint
 
-SETTINGS_FILE = Path(__file__).with_name('.multi_settings.json')
-MAX_MARKETS = 12
+SETTINGS_FILE = C.DATA_DIR / 'web' / '.multi_settings.json'
+# 品种 × 周期组合数量不设上限：每路各起一套线程并各自轮询行情，能开多少由机器资源决定。
 _FIELDS = ('source', 'symbol', 'interval')
 _RULES = {'atr_mult': ('ATR_MULT', float, .1, 3.),
           'min_tp1_atr': ('MIN_TP1_ATR', float, 0., 10.),
@@ -95,8 +95,8 @@ class MarketManager:
             # 不把损坏的多路设置当作「首次使用」，以免回退到单路并覆盖原档。
             data = json.loads(self.path.read_text(encoding='utf-8-sig'))
             rows = data['markets']
-        if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_MARKETS:
-            raise ValueError('监控市场数量无效')
+        if not isinstance(rows, list) or not rows:
+            raise ValueError(f'监控市场数量无效（{len(rows) if isinstance(rows, list) else 0} 个）')
         self.shared = _globals(data)
         for key, (attr, *_) in _RULES.items():
             setattr(C, attr, self.shared[key])
@@ -109,19 +109,22 @@ class MarketManager:
             if key in keys:
                 raise ValueError('监控市场重复，请检查本地设置和存档')
             keys.add(key)
-            self.engines[mid] = self._make(mid, key, paused=row.get('paused') is True)
+            self.engines[mid] = self._make(mid, key, paused=row.get('paused') is True,
+                                           trade_market=row.get('trade_market') is not False)
         self.active = data.get('active') if data.get('active') in self.engines else next(iter(self.engines))
         self.next_id = max(int(data.get('next_id', 1)), max(int(k[1:]) for k in self.engines) + 1)
         if first:
             self.engines['m1'].import_single_checkpoint()
         self._save()
 
-    def _make(self, mid, key, paused=False):
+    def _make(self, mid, key, paused=False, trade_market=True):
         source, symbol, interval = key
         e = live.LiveEngine(symbol, interval, source=source, settings_path=None, instance_id=mid)
         e.on_mt5_resolved = self._resolved
         self._apply_shared(e)
         e.paused = paused
+        # 多路模式下引擎不落地自己的设置档，逐市场实盘开关由管理器一并存
+        e.trade_market_on = trade_market
         return e
 
     def _resolved(self, e, actual):
@@ -146,7 +149,8 @@ class MarketManager:
                 setattr(e, attr, self.shared[key])
 
     def _save(self):
-        rows = [dict(id=mid, paused=e.paused, **dict(zip(_FIELDS, _target(e))))
+        rows = [dict(id=mid, paused=e.paused, trade_market=bool(getattr(e, 'trade_market_on', True)),
+                     **dict(zip(_FIELDS, _target(e))))
                 for mid, e in self.engines.items()]
         live_checkpoint.write(self.path, dict(active=self.active, next_id=self.next_id,
                                               markets=rows, **self.shared))
@@ -206,8 +210,13 @@ class MarketManager:
                                         error=state.get('error', ''), paused=e.paused, busy=bool(ai.get('busy')),
                                         task=ai.get('task', ''), phase=ai.get('phase', 'planning'),
                                         position=bool(state.get('position')), pending=bool(state.get('pending')),
+                                        # 方向：有仓位看仓位，没仓位看挂单；都没有就是 None（页面不显示方向）
+                                        position_side=(state.get('position') or {}).get('side'),
+                                        pending_side=(state.get('pending') or {}).get('side'),
+                                        # 当前趋势状态（五类周期之一，含"震荡区间"）
+                                        cycle=(state.get('plan') or {}).get('cycle'),
                                         last_action=(state.get('last_decision') or {}).get('action', '')))
-            return dict(active=self.active, markets=markets, max_markets=MAX_MARKETS, **status)
+            return dict(active=self.active, markets=markets, **status)
 
     def add(self, body):
         with self.lock:
@@ -230,8 +239,6 @@ class MarketManager:
                         if key not in occupied:
                             additions.append(key)
                             occupied.add(key)
-                        if len(self.engines) + len(additions) > MAX_MARKETS:
-                            raise ValueError(f'最多同时监控 {MAX_MARKETS} 个市场')
                 if additions and source in live._BINANCE_SOURCES:
                     for sym in dict.fromkeys(item[1] for item in additions):
                         if sym not in live._presets(source):
@@ -289,6 +296,13 @@ class MarketManager:
             except OSError:
                 self.active, self.engines = previous, engines
                 return self.list_markets(ok=False, error='监控设置未能存盘')
+        # 停线程之前先把这一路在券商侧的挂单撤掉、持仓平掉，否则单子会留在账户里没人管。
+        bridge = getattr(removed, 'bridge', None)
+        if bridge is not None:
+            try:
+                bridge.flush("删除市场")
+            except Exception:           # noqa: BLE001 —— 收尾失败也要能删，不能把异常抛给页面
+                pass
         removed.stop()
         return self.list_markets(ok=True)
 

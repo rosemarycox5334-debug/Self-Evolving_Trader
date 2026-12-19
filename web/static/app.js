@@ -18,13 +18,24 @@
   const EVT = { init_zone: "给出区间", rezone: "换区间", skip: "跳过" };
 
   const pad = n => String(n).padStart(2, "0");
+  // MT5 的 K 线时间戳是券商服务器时间（当 UTC 编码），按 UTC 渲染才和 MT5 终端一致；
+  // 币安的时间戳是真实 UTC，按本地时区渲染才是用户墙上的时间。
+  let TIME_UTC = false;
+  const hm = t => {
+    const d = new Date(t * 1000);
+    return TIME_UTC ? `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`
+                    : `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  const mdhm = t => {
+    const d = new Date(t * 1000);
+    return TIME_UTC ? `${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${hm(t)}`
+                    : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm(t)}`;
+  };
   const fmtCountdown = sec => {
     const s = Math.max(0, Math.floor(sec));
     const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
     return h > 0 ? `${pad(h)}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
   };
-  const hm = t => { const d = new Date(t * 1000); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
-  const mdhm = t => { const d = new Date(t * 1000); return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm(t)}`; };
   const fx = (v, d = 2) => (v === null || v === undefined || v === 0 || isNaN(v)) ? "—" : Number(v).toFixed(d);
   const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
 
@@ -482,6 +493,8 @@
     $('summaryText').textContent = '等待第一次决策…';
     $('streamSub').textContent = '等待下一根';
     $('posDot').classList.remove('on');
+    decHtml = null;
+    panelHtml.clear();
     ['decCards', 'tab-position', 'tab-timeline', 'tab-settings', 'hiTf', 'tfChip', 'marketSource',
       'baseTag', 'highTag', 'cdLabel'].forEach(id => $(id).replaceChildren());
     ['symName', 'price', 'cdNum'].forEach(id => $(id).textContent = '—');
@@ -491,14 +504,75 @@
     $('price').classList.remove('up', 'down'); $('toast').classList.remove('show');
     setAi({main: '切换中', sub: '正在刷新行情'});
     notifiedFeedFailure = '';
-    [feedDialog, $('binanceAssistDialog'), $('leaveBinanceDialog'), marketDialog].forEach(d => { if (d.open) d.close(); });
+    [feedDialog, $('binanceAssistDialog'), $('leaveBinanceDialog'), marketDialog, $('confirmDialog')].forEach(d => { if (d && d.open) d.close(); });
+  }
+
+  /* ---- 应用内确认框（取代浏览器原生 confirm）---- */
+  let confirmResolve = null;
+  function askConfirm({ title, body, warn = "", okText = "确定", danger = false }) {
+    const dlg = $("confirmDialog");
+    if (!dlg) return Promise.resolve(window.confirm(body));   // 兜底：元素缺失时退回原生
+    $("confirmTitle").textContent = title;
+    $("confirmBody").innerHTML = body;
+    $("confirmWarn").textContent = warn || "";
+    const ok = $("confirmOk");
+    ok.textContent = okText;
+    ok.classList.toggle("confirm-ok", !!danger);
+    if (confirmResolve) { const prev = confirmResolve; confirmResolve = null; prev(false); }
+    return new Promise(resolve => {
+      confirmResolve = resolve;
+      dlg.returnValue = "";
+      dlg.showModal();
+    });
+  }
+  $("confirmCancel").onclick = () => $("confirmDialog").close("cancel");
+  $("confirmOk").onclick = () => $("confirmDialog").close("ok");
+  $("confirmDialog").addEventListener("close", () => {
+    const done = confirmResolve;
+    confirmResolve = null;
+    if (done) done($("confirmDialog").returnValue === "ok");
+  });
+
+  /* ---- 长文本（区间理由 / 最新决策理由）：默认收起，点开展开；纵向滚动、自动换行 ---- */
+  const reasonOpen = { zone: false, decision: false };
+  function reasonBlock(text, key) {
+    if (!text) return "";
+    const open = !!reasonOpen[key];
+    return `<div class="reason-wrap">
+      <div class="reason${open ? "" : " clamped"}">${esc(text)}</div>
+      <button type="button" class="reason-toggle" data-reason-toggle="${key}">${open ? "收起" : "展开全部"}</button>
+    </div>`;
+  }
+  document.addEventListener("click", e => {
+    const btn = e.target.closest("[data-reason-toggle]");
+    if (!btn) return;
+    const key = btn.dataset.reasonToggle;
+    reasonOpen[key] = !reasonOpen[key];
+    const box = btn.previousElementSibling;
+    if (box) box.classList.toggle("clamped", !reasonOpen[key]);
+    btn.textContent = reasonOpen[key] ? "收起" : "展开全部";
+  });
+
+  // 趋势状态（五类周期）：震荡区间也算一种状态，一样要显示
+  function cycleMini(m) {
+    if (!m.cycle) return "";
+    const color = CYCLE_COLOR[m.cycle] || "#5eead4";
+    return `<em class="cyc-mini" style="color:${color}" title="当前趋势状态：${esc(m.cycle)}">${esc(m.cycle)}</em>`;
+  }
+
+  // 方向标签：有持仓/挂单才显示，空仓不显示
+  function dirChip(m) {
+    const side = m.position ? m.position_side : (m.pending ? m.pending_side : null);
+    if (side !== "buy" && side !== "sell") return "";
+    const buy = side === "buy";
+    return `<em class="dir-chip ${buy ? "dir-buy" : "dir-sell"}" title="${buy ? "多" : "空"}">${buy ? "多" : "空"}</em>`;
   }
 
   function renderMarkets(data) {
     marketData = data;
     const list = $('marketList');
     const old = new Map([...list.children].map(el => [el.dataset.id, el]));
-    $('marketCount').textContent = `${data.markets.length} / ${data.max_markets}`;
+    $('marketCount').textContent = `${data.markets.length}`;
     for (const m of data.markets) {
       let card = old.get(m.id);
       if (!card) {
@@ -517,8 +591,8 @@
       const name = `${sourceNames[m.source] || m.source} · ${m.symbol} · ${m.interval}`;
       pick.title = `${name} · ${m.error || phase}${m.last_action ? ' · 最近：' + (ACT[m.last_action] || m.last_action) : ''}`;
       pick.innerHTML = `<span><b>${esc(m.symbol)}</b>${esc(m.interval)}</span>
-        <span><strong>${esc(price)}</strong><small class="${m.position ? 'watch-pos' : m.pending ? 'watch-order' : ''}">${m.position ? '持仓' : m.pending ? '挂单' : '空仓'}</small></span>
-        <span><i class="${m.error ? 'watch-fail' : ''}">${esc(phase)}</i><small>${esc(sourceNames[m.source] || m.source)}</small></span>`;
+        <span><strong>${esc(price)}</strong>${dirChip(m)}<small class="${m.position ? 'watch-pos' : m.pending ? 'watch-order' : 'watch-flat'}">${m.position ? '持仓' : m.pending ? '挂单' : '空仓'}</small></span>
+        <span><i class="${m.error ? 'watch-fail' : ''}">${esc(phase)}</i>${cycleMini(m)}<small>${esc(sourceNames[m.source] || m.source)}</small></span>`;
       remove.disabled = data.markets.length <= 1;
       remove.title = remove.disabled ? '至少保留一个市场' : `移除 ${name}`;
       remove.setAttribute('aria-label', remove.title);
@@ -568,9 +642,18 @@
     if (!m || mutating) return;
     const path = '/' + encodeURIComponent(m.id);
     if (e.target.closest('.watch-remove')) {
-      if (marketData.markets.length <= 1) return;
-      const risk = m.position ? '当前有模拟持仓。' : m.pending ? '当前有模拟挂单。' : '';
-      if (confirm(`确定移除 ${sourceNames[m.source] || m.source} · ${m.symbol} · ${m.interval}？\n${risk}移除后将停止监控该市场。`)) changeMarkets(path, 'DELETE');
+      if (marketData.markets.length <= 1) { toast('至少要保留一个监控市场'); return; }
+      const hold = m.position ? '该市场当前有持仓，移除会先把仓位处理掉（实盘开启时是真实平仓）。'
+        : m.pending ? '该市场当前有挂单，移除前会先撤单。'
+        : '移除后这个市场会停止行情与分析，已有的经验卡不会被删除。';
+      askConfirm({
+        title: '移除监控市场',
+        body: `${esc(m.symbol)} · ${esc(m.interval)}`
+          + `<br><span class="cm-k">数据源 </span><span class="cm-v">${esc(sourceNames[m.source] || m.source)}</span>`,
+        warn: hold,
+        okText: '确定移除',
+        danger: true,
+      }).then(ok => { if (ok) changeMarkets(path, 'DELETE'); });
     } else if (m.id !== activeId && e.target.closest('.watch-pick')) changeMarkets(path + '/select', 'POST');
   };
   $('marketList').addEventListener('wheel', e => {
@@ -580,19 +663,88 @@
     e.preventDefault();
   }, { passive: false });
 
+  // 品种目录：MT5 直接来自终端（/api/config 的 presets），其它数据源仍手填
+  let marketPresets = [];
+
+  function usingSymbolPicker() {
+    return $('marketSourceSelect').value === 'mt5' && !$('marketSymbolPick').hidden;
+  }
+
+  function pickedSymbols() {
+    return [...$('marketSymbolList').querySelectorAll('input:checked')].map(el => el.value);
+  }
+
+  function updateSymbolCount() {
+    const el = $('marketSymbolCount');
+    if (el) el.textContent = `已选 ${pickedSymbols().length} 个`;
+  }
+
+  function renderSymbolPicker(filter = '') {
+    const q = String(filter).trim().toUpperCase();
+    const names = q ? marketPresets.filter(n => n.toUpperCase().includes(q)) : marketPresets;
+    const box = $('marketSymbolList');
+    const prev = new Set(pickedSymbols());
+    if (!names.length) {
+      const empty = document.createElement('p');
+      empty.className = 'assist-dialog-note';
+      empty.textContent = marketPresets.length ? '没有匹配的品种。' : 'MT5 品种目录还没读到，请确认终端已登录。';
+      box.replaceChildren(empty);
+    } else {
+      box.replaceChildren(...names.map(name => {
+        const label = document.createElement('label');
+        label.className = 'mt5-sym-item';
+        const input = document.createElement('input');
+        input.type = 'checkbox'; input.value = name; input.checked = prev.has(name);
+        const span = document.createElement('span');
+        span.textContent = name;
+        label.append(input, span);
+        return label;
+      }));
+    }
+    updateSymbolCount();
+  }
+
+  // MT5 的品种目录单独拉：对话框里当前市场可能是币安，不能拿当前市场的 presets 顶替
+  async function loadMt5Symbols(fallback) {
+    $('marketSymbolList').textContent = '正在读取 MT5 品种目录…';
+    let names = [];
+    try {
+      const res = await fetch('/api/symbols?source=mt5', { cache: 'no-store' });
+      const data = await res.json();
+      names = (data && Array.isArray(data.symbols)) ? data.symbols : [];
+    } catch { /* 网络失败走兜底 */ }
+    if (!names.length && Array.isArray(fallback)) names = fallback.slice();
+    marketPresets = names;
+    renderSymbolPicker($('marketSymbolSearch').value || '');
+  }
+
+  async function applySymbolSource(source, fallback) {
+    const pick = source === 'mt5';
+    $('marketSymbolPick').hidden = !pick;
+    $('marketSymbols').hidden = pick;
+    $('marketSymbolsHint').hidden = pick;
+    $('marketSymbols').required = !pick;
+    if (!pick) { marketPresets = []; return; }
+    await loadMt5Symbols(fallback);
+  }
+
   function batchValues() {
     const source = $('marketSourceSelect').value;
-    let text = $('marketSymbols').value;
-    if (source !== 'mt5') text = text.toUpperCase();
-    const symbols = [...new Set(text.split(/[\s,，]+/).filter(Boolean))];
+    let symbols;
+    if (usingSymbolPicker()) {
+      symbols = pickedSymbols();
+    } else {
+      let text = $('marketSymbols').value;
+      if (source !== 'mt5') text = text.toUpperCase();
+      symbols = [...new Set(text.split(/[\s,，]+/).filter(Boolean))];
+    }
     const intervals = [...$('marketIntervals').querySelectorAll('input:checked')].map(el => el.value);
     return {source, symbols, intervals};
   }
   function updateEstimate() {
     const {source, symbols, intervals} = batchValues();
     $('marketSymbols').placeholder = source === 'mt5' ? 'XAUUSD EURUSD' : source === 'tradingview' ? 'OANDA:XAUUSD, NASDAQ:AAPL' : 'BTCUSDT, ETHUSDT';
-    const slots = marketData.max_markets - marketData.markets.length;
-    $('marketEstimate').textContent = `${symbols.length} 个品种 × ${intervals.length} 个周期 · 剩余 ${slots} 个名额。重复组合会跳过，添加后显示首个新市场。`;
+    $('marketEstimate').textContent = `${symbols.length} 个品种 × ${intervals.length} 个周期。重复组合会跳过，添加后显示首个新市场。`;
   }
   $('marketAdd').onclick = async () => {
     if (!activeId || !marketData || mutating) return;
@@ -608,15 +760,32 @@
       label.append(input, iv); return label;
     }));
     $('marketSymbols').value = ''; $('marketError').textContent = '';
+    marketPresets = Array.isArray(cfg.presets) ? cfg.presets.slice() : [];
+    $('marketSymbolSearch').value = '';
+    applySymbolSource(cfg.source, cfg.presets);
     updateEstimate(); marketDialog.showModal();
   };
   $('marketCancel').onclick = () => marketDialog.close();
   marketDialog.oncancel = e => { if (mutating) e.preventDefault(); };
   $('marketForm').oninput = () => { $('marketError').textContent = ''; updateEstimate(); };
+  $('marketSourceSelect').onchange = () => {
+    $('marketError').textContent = '';
+    applySymbolSource($('marketSourceSelect').value);
+    updateEstimate();
+  };
+  $('marketSymbolSearch').oninput = () => renderSymbolPicker($('marketSymbolSearch').value);
+  $('marketSymbolList').onchange = () => { $('marketError').textContent = ''; updateSymbolCount(); updateEstimate(); };
+  $('marketSymbolClear').onclick = () => {
+    $('marketSymbolList').querySelectorAll('input:checked').forEach(el => { el.checked = false; });
+    updateSymbolCount(); updateEstimate();
+  };
   $('marketForm').onsubmit = e => {
     e.preventDefault();
     const {source, symbols, intervals} = batchValues();
-    if (!symbols.length || !intervals.length) { $('marketError').textContent = '请填写品种并至少选择一个周期。'; return; }
+    if (!symbols.length || !intervals.length) {
+      $('marketError').textContent = usingSymbolPicker() ? '请至少勾选一个品种和一个周期。' : '请填写品种并至少选择一个周期。';
+      return;
+    }
     changeMarkets('', 'POST', { source, symbols: symbols.join(', '), intervals });
   };
   let warnedStreamRun = null;
@@ -682,6 +851,8 @@
       applyHeatToggle(isBinanceSource(s.source));
     }
     S = s;
+    TIME_UTC = !!s.time_utc;
+    renderAccount(s);        // 账户是全局的，行情还在连的时候也要显示
     if (first) {
       if (id) loadMarkets();
       connectStream();
@@ -714,7 +885,10 @@
     if (s.error && !s.connectivity_failed) toast(s.error);
   }
 
-  function setAi({ main, sub, cls = "", err }) {
+  function setAi({ main, sub, cls = "", err, busy = false }) {
+    const analyze = $("analyzeBtn");
+    // 只在"AI 正在思考"时禁用；出错后要能再点一次重试
+    if (analyze) analyze.disabled = !!busy;
     const pill = $("aiPill");
     pill.className = "ai-pill " + (err ? "err" : cls);
     $("aiMain").textContent = err ? "连接异常" : main;
@@ -736,6 +910,52 @@
     if (zn) zn.textContent = `当前区间带宽≈${(2 * am * atr).toFixed(1)} 点`;
   }
 
+  /* ---------------- 顶栏：交易账户 + 实盘标记 ---------------- */
+  const money = (v, currency) => (v === null || v === undefined || isNaN(v))
+    ? "—" : `${Number(v).toFixed(2)}${currency ? " " + currency : ""}`;
+  let acctSig = "";
+  function renderAccount(s) {
+    const box = $("acctBox"), badge = $("liveBadge");
+    if (!box || !badge) return;
+    const a = (s && s.account) || {}, t = (s && s.trading) || {};
+    const sig = JSON.stringify([a.login, a.server, a.balance, a.equity, a.margin_free, a.currency,
+                                a.connected, a.error, t.enabled, t.market_on]);
+    if (sig === acctSig) return;
+    acctSig = sig;
+    const online = a.connected === true;
+    $("acctLogin").textContent = a.login ? String(a.login) : "—";
+    $("acctServer").textContent = online ? (a.server || "已连接") : (a.error || "未连接");
+    $("acctBalance").textContent = online ? money(a.balance, a.currency) : "—";
+    $("acctEquity").textContent = online ? money(a.equity) : "—";
+    // 净值后面跟浮动盈亏：浮盈绿、浮亏红
+    const floatEl = $("acctFloat");
+    if (online && a.balance != null && a.equity != null) {
+      const pnl = Number(a.equity) - Number(a.balance);
+      const zero = Math.abs(pnl) < 0.005;
+      floatEl.textContent = zero ? "(0.00)" : `(${pnl > 0 ? "+" : ""}${pnl.toFixed(2)})`;
+      floatEl.className = "acct-float " + (zero ? "acct-flat" : (pnl > 0 ? "acct-up" : "acct-down"));
+      floatEl.title = `浮动盈亏 = 净值 ${money(a.equity)} − 余额 ${money(a.balance)} = ${pnl.toFixed(2)}`
+        + `${pnl > 0 ? "（浮盈）" : pnl < 0 ? "（浮亏）" : ""}`;
+    } else {
+      floatEl.textContent = "";
+      floatEl.className = "acct-float";
+      floatEl.title = "";
+    }
+    box.classList.toggle("off", !online);
+    box.title = online
+      ? `账户 ${a.login ?? "—"} · ${a.server || ""}${a.company ? " · " + a.company : ""}\n`
+        + `余额 ${money(a.balance, a.currency)} · 净值 ${money(a.equity)} · 可用 ${money(a.margin_free)}\n`
+        + `浮动盈亏 ${(Number(a.equity) - Number(a.balance)).toFixed(2)}`
+        + `${a.leverage ? " · 杠杆 1:" + a.leverage : ""}`
+      : (a.error || "交易终端未连接");
+    // 风险可见：全局开关打开时顶栏常驻红色标记；本市场停单时降级为琥珀色提示
+    const armed = !!t.enabled, marketOn = t.market_on !== false;
+    badge.hidden = !armed;
+    badge.classList.toggle("warn", armed && !marketOn);
+    badge.textContent = armed && !marketOn ? "实盘已开 · 本市场停单" : "实盘下单中";
+    badge.title = armed && !marketOn ? "全局实盘下单已开启，但当前市场只模拟不下单" : "实盘下单已开启，真实订单会发送到 MT5";
+  }
+
   function renderTop(s) {
     $("symName").textContent = s.symbol;
     $("tfChip").textContent = s.interval || "";
@@ -750,13 +970,14 @@
       lastPrice = s.price;
     }
     const a = s.ai;
-    if (a.paused) setAi({ main: "AI 已暂停", sub: "点击继续", cls: "paused" });
-    else if (a.recovering) setAi({ main: "恢复模拟局", sub: `剩 ${a.recovering} 根 · 只执行原订单`, cls: "busy" });
-    else if (a.busy) setAi({ main: "AI 思考中", sub: a.task, cls: "busy" });
+    const busy = !!a.busy || !!a.recovering;      // 忙的时候禁用「立即分析」，避免重复触发
+    if (a.paused) setAi({ main: "AI 已暂停", sub: "点击继续", cls: "paused", busy });
+    else if (a.recovering) setAi({ main: "恢复模拟局", sub: `剩 ${a.recovering} 根 · 只执行原订单`, cls: "busy", busy });
+    else if (a.busy) setAi({ main: "AI 思考中", sub: a.task, cls: "busy", busy });
     else {
       const sub = { waiting: "等价格碰区间", skipping: `铁丝网 · 跳过剩 ${a.skip_left} 根`,
                     engaged: "下一根收盘决策", planning: "准备开局" }[a.phase] || a.phase;
-      setAi({ main: a.phase === "skipping" ? "AI 观望" : "AI 待命", sub });
+      setAi({ main: a.phase === "skipping" ? "AI 观望" : "AI 待命", sub, busy });
     }
     const tfSec = s.tf_sec || 900;
     const hasCd = s.countdown != null && isFinite(s.countdown);
@@ -822,11 +1043,22 @@
         <div><span>支撑</span><b class="c-sup">${fx(p.lower)}</b></div>
         <div><span>阻力带</span><b class="small">${p.upper_band ? fx(p.upper_band[0]) + " – " + fx(p.upper_band[1]) : "—"}</b></div>
         <div><span>支撑带</span><b class="small">${p.lower_band ? fx(p.lower_band[0]) + " – " + fx(p.lower_band[1]) : "—"}</b></div></div>
-        ${p.reason ? `<div class="reason">${esc(p.reason)}</div>` : ""}</div>`;
+        ${reasonBlock(p.reason, "zone")}</div>`;
     }
     const d = s.last_decision;
     if (d) {
-      h += `<div class="card"><div class="card-h"><span class="card-t">DECISION · 最新决策</span>
+      // 最新决策可能已经失效（被撤、被券商拒单、已成交离场）：和当前状态对一下再标注
+      const placeAction = d.action === "place_stop" || d.action === "place_limit";
+      const stillPending = placeAction && s.pending
+        && s.pending.side === d.side
+        && Math.abs(Number(s.pending.entry ?? 0) - Number(d.entry ?? 0)) < 1e-6;
+      const filledPosition = placeAction && s.position && s.position.side === d.side
+        && Math.abs(Number(s.position.entry ?? 0) - Number(d.entry ?? 0)) < 1e-6;
+      const stale = placeAction && !stillPending && !filledPosition;
+      const staleTag = stale
+        ? `<span class="dead-chip" title="这笔挂单已被撤销、被券商拒单，或已成交离场；当前状态见「持仓」页">已失效</span>` : "";
+      h += `<div class="card${stale ? " card-stale" : ""}"><div class="card-h"><span class="card-t">DECISION · 最新决策</span>
+        ${staleTag}
         <span class="muted small mono">${d.settled_at ? mdhm(d.settled_at) : (d.t ? mdhm(d.t + s.tf_sec) : "")}</span></div>
         <div>${actBadge(d)} ${cycleChip(d.cycle)}</div>`;
       if (d.action === "tp1_partial" && d.exit) h += `<div class="kv"><div><span>平半仓价</span><b class="c-tp">${fx(d.exit)}</b></div>
@@ -840,11 +1072,30 @@
         <div><span>TP1</span><b class="c-tp">${fx(d.tp1)}</b></div>
         <div><span>TP2</span><b class="c-tp">${fx(d.tp2)}</b></div>
         <div><span>TP1 盈亏比</span><b>${rr(d)}</b></div></div>`;
-      if (d.reason) h += `<div class="reason">${esc(d.reason)}</div>`;
+      if (d.reason) h += reasonBlock(d.reason, "decision");
+      if (stale) h += `<div class="muted small">这笔挂单已不在券商/模拟局的挂单里（撤单、拒单或已成交），`
+        + `当前状态以「持仓」页为准。</div>`;
       h += `</div>`;
     }
-    $("decCards").innerHTML = h;
+    paintPanel(decCardsEl, h);
   }
+
+  /* 统一的面板重绘：内容没变就不碰 DOM；真要重绘时把侧栏滚动位置原样还原。
+     每秒一次的状态轮询会反复重绘，不这么做的话用户往上翻一点就会被拽回去。 */
+  const panelHtml = new Map();
+  function paintPanel(el, html) {
+    if (!el) return;
+    const key = el.id || "panel";
+    if (panelHtml.get(key) === html) return;
+    const scroller = el.closest(".tab-body");
+    const keep = scroller ? scroller.scrollTop : 0;
+    el.innerHTML = html;
+    panelHtml.set(key, html);
+    if (scroller && Math.abs(scroller.scrollTop - keep) > 1) scroller.scrollTop = keep;
+  }
+
+  let decHtml = null;               // 上次渲染的决策卡 HTML，用来跳过无效重绘
+  const decCardsEl = $("decCards");
 
   /* ---------------- AI 实时分析（SSE 流式 + 打字机） ---------------- */
   const PHASE_NAME = { planning: "开局判周期", skipping: "重新判周期", waiting: "等待入场",
@@ -852,7 +1103,8 @@
   const segs = new Map();            // id -> 段
   let streamAtBottom = true, liveSeg = null;
   const pane = $("streamPane");
-  pane.addEventListener("scroll", () => { streamAtBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40; }, { passive: true });
+  // 最新一段在最上面：贴顶时自动跟随，用户往下翻看历史就停住，不再把他拽回去
+  pane.addEventListener("scroll", () => { streamAtBottom = pane.scrollTop < 24; }, { passive: true });
 
   // 从流到一半的 JSON 里取字段（不等它完整）
   function partialStr(raw, key) {
@@ -906,11 +1158,21 @@
     el.className = "seg";
     el.innerHTML = `<div class="seg-sep">${d.t ? hm(d.t) : ""} · <b>${PHASE_NAME[d.phase] || d.phase || "分析"}</b></div>
       <div class="think" style="display:none"><span class="think-tag">THINKING · 思考</span><div class="think-txt"></div></div>
-      <div class="ana-chips"></div><div class="ana"></div>`;
-    pane.appendChild(el);
+      <div class="ana-chips"></div><div class="ana"></div>
+      <button type="button" class="reason-toggle seg-toggle" hidden>展开全部</button>`;
+    pane.prepend(el);        // 最新的排在最上面
     const g = { id: d.id, el, think: el.querySelector(".think"), thinkTxt: el.querySelector(".think-txt"),
                 chips: el.querySelector(".ana-chips"), ana: el.querySelector(".ana"), phase: d.phase,
+                toggle: el.querySelector(".seg-toggle"), userOpen: false, finished: null,
                 rRaw: "", cRaw: "", rShown: 0, aShown: 0, chipSig: "", done: false };
+    g.thinkTxt.addEventListener("scroll", () => {
+      g.thinkAtBottom = g.thinkTxt.scrollHeight - g.thinkTxt.scrollTop - g.thinkTxt.clientHeight < 24;
+    }, { passive: true });
+    g.toggle.onclick = () => {
+      g.userOpen = !g.userOpen;
+      el.classList.toggle("open", g.userOpen);
+      g.toggle.textContent = g.userOpen ? "收起" : "展开全部";
+    };
     segs.set(d.id, g);
     while (segs.size > 8) { const [k, v] = segs.entries().next().value; v.el.remove(); segs.delete(k); }
     feedSeg(g, d.reasoning || "", d.content || "");
@@ -931,7 +1193,7 @@
         g.think.style.display = "";
         g.thinkTxt.textContent = g.rRaw.slice(Math.max(0, g.rShown - 900), g.rShown);
         g.thinkTxt.classList.toggle("long", g.thinkTxt.scrollHeight > g.thinkTxt.clientHeight + 2);
-        g.thinkTxt.scrollTop = g.thinkTxt.scrollHeight;
+        if (g.thinkAtBottom !== false) g.thinkTxt.scrollTop = g.thinkTxt.scrollHeight;
       }
       const reason = partialStr(g.cRaw, "reason") ?? "";
       if (g.aShown < reason.length) g.aShown = Math.min(reason.length, g.aShown + Math.max(1, Math.ceil((reason.length - g.aShown) / 14)));
@@ -942,8 +1204,16 @@
       if (g.ana.__h !== html) { g.ana.innerHTML = html; g.ana.__h = html; }
       const sig = g.cRaw.length;
       if (sig !== g.chipSig) { g.chipSig = sig; const ch = chipsHtml(g.cRaw, g.phase); if (g.chips.__h !== ch) { g.chips.innerHTML = ch; g.chips.__h = ch; } }
+      // 这一段打完了才收起，流式过程中保持全展开
+      const finished = g.done && g.aShown >= reason.length;
+      if (finished !== g.finished) {
+        g.finished = finished;
+        g.el.classList.toggle("done", finished);
+        g.toggle.hidden = !finished;
+        if (!finished) { g.userOpen = false; g.el.classList.remove("open"); g.toggle.textContent = "展开全部"; }
+      }
     }
-    if (streamAtBottom) pane.scrollTop = pane.scrollHeight;
+    if (streamAtBottom) pane.scrollTop = 0;
     requestAnimationFrame(typeLoop);
   }
   requestAnimationFrame(typeLoop);
@@ -997,8 +1267,13 @@
       const lo = Math.min(p.sl, p.tp2, p.entry), hi = Math.max(p.sl, p.tp2, p.entry);
       const pos = v => ((v - lo) / ((hi - lo) || 1) * 100).toFixed(1);
       const buy = p.side === "buy";
-      h = `<div class="card"><div class="card-h"><span class="card-t">POSITION · 模拟持仓</span>
+      const liveTag = p.real
+        ? `<span class="live-chip" title="已在券商账户里真实成交">实盘${p.orphan ? " · 遗留仓" : ""}</span>`
+        : `<span class="sim-chip" title="只在模拟局里，券商账户没有这笔仓位">模拟</span>`;
+      h = `<div class="card"><div class="card-h">
+        <span class="card-t">POSITION · ${p.real ? "真实持仓" : "模拟持仓"}</span>${liveTag}
         <span class="badge ${buy ? "b-buy" : "b-sell"}">${buy ? "多单" : "空单"}${s.tentative_fill ? " · 已成交(收盘确认)" : ""}</span></div>
+        ${p.real ? `<div class="muted small mono">券商 #${p.live_ticket ?? "—"} · ${p.live_volume ?? "—"} 手</div>` : ""}
         <div class="muted small">浮动盈亏</div>
         <div class="bigR" style="color:${R >= 0 ? C.up : C.down}">${R >= 0 ? "+" : ""}${R.toFixed(2)} R</div>
         <div class="bar-track" style="background:linear-gradient(90deg, ${buy ? "rgba(255,92,122,.5), rgba(255,255,255,.06) 40%, rgba(46,230,182,.5)" : "rgba(46,230,182,.5), rgba(255,255,255,.06) 60%, rgba(255,92,122,.5)"})">
@@ -1017,8 +1292,11 @@
         <div class="muted small">止盈止损及反向平仓触价即实时结算（不等收盘）；TP1 平一半，剩半仓用原止损扛到 TP2。</div></div>`;
     } else if (o) {
       const dist = s.price != null ? (o.entry - s.price) : null;
-      h = `<div class="card"><div class="card-h"><span class="card-t">ORDER · 挂单中</span>
+      h = `<div class="card"><div class="card-h">
+        <span class="card-t">ORDER · ${o.real ? "真实挂单" : "挂单中"}</span>
+        ${o.real ? `<span class="live-chip" title="已在券商账户里挂出">实盘</span>` : `<span class="sim-chip">模拟</span>`}
         <span class="badge ${o.side === "buy" ? "b-buy" : "b-sell"}">${o.kind === "stop" ? "突破单" : "限价单"} · ${o.side === "buy" ? "多" : "空"}</span></div>
+        ${o.real ? `<div class="muted small mono">券商 #${o.live_ticket ?? "—"}</div>` : ""}
         <div class="kv"><div><span>挂单价</span><b class="c-entry">${fx(o.entry)}</b></div>
         <div><span>距现价</span><b>${dist == null ? "—" : (dist >= 0 ? "+" : "") + dist.toFixed(2)}</b></div>
         <div><span>止损</span><b class="c-sl">${fx(o.sl)}</b></div>
@@ -1027,7 +1305,7 @@
     } else {
       h = `<div class="card"><div class="empty">空仓 · 没有挂单</div></div>`;
     }
-    $("tab-position").innerHTML = h;
+    paintPanel($("tab-position"), h);
   }
 
   function tlItem(st) {
@@ -1065,8 +1343,9 @@
       h += [...ep.steps].reverse().filter(x => !(x.kind === "decision" && x.action === "hold")).map(tlItem).join("");
     }
     const box = $("tab-timeline");
-    box.innerHTML = h;
-    box.querySelectorAll(".tl-item").forEach(el => el.addEventListener("click", () => el.classList.toggle("open")));
+    const changed = panelHtml.get("tab-timeline") !== h;
+    paintPanel(box, h);
+    if (changed) box.querySelectorAll(".tl-item").forEach(el => el.addEventListener("click", () => el.classList.toggle("open")));
   }
 
   function renderSummary(s) {
@@ -1082,6 +1361,38 @@
 
   /* ---------------- 设置页 ---------------- */
   let cfgLoaded = false, CFG = {};
+
+  // 交易账户 / 下单开关：账户列表是全局的，和当前市场的配置分开拉
+  let ACCOUNTS = null;
+  async function loadAccounts(force) {
+    if (!force && ACCOUNTS) return ACCOUNTS;
+    try {
+      const res = await fetch('/api/accounts', { cache: 'no-store' });
+      ACCOUNTS = await res.json();
+    } catch {
+      ACCOUNTS = { ok: false, error: '交易模块未就绪', accounts: [], active: null, trading: {} };
+    }
+    return ACCOUNTS;
+  }
+
+  async function postTrade(body) {
+    try {
+      const res = await fetch('/api/trade', { method: 'POST',
+        headers: { 'content-type': 'application/json', ...marketHeaders() }, body: JSON.stringify(body) });
+      const data = await res.json();
+      if (!res.ok || !data.ok) { toast(data.error || '实盘下单设置失败'); return null; }
+      const trading = { enabled: !!data.enabled, risk_pct: data.risk_pct, market_on: data.market_on !== false };
+      if (S) S.trading = trading;
+      // 设置页每次重渲染都从 ACCOUNTS 取值，改完要同步，否则开关会显示回旧状态
+      if (ACCOUNTS && ACCOUNTS.trading) Object.assign(ACCOUNTS.trading, trading);
+      acctSig = '';
+      if (S) renderAccount(S);
+      return data;
+    } catch {
+      toast('实盘下单设置失败，请检查服务连接');
+      return null;
+    }
+  }
   function bindCardSummary() {
     const summary = $("cardsSummary");
     let requestId = 0;
@@ -1102,31 +1413,49 @@
       }
     };
     $("refreshCards").onclick = load;
-    const supportBtn = $("supportAuthor");
-    if (supportBtn) supportBtn.onclick = showSupportDialog;
     load();
   }
 
-  function showSupportDialog() {
-    document.getElementById("supportMask")?.remove();
-    const mask = document.createElement("div");
-    mask.id = "supportMask";
-    mask.className = "support-mask";
-    mask.innerHTML = `
-      <div class="support-dialog">
-        <button type="button" class="support-close" aria-label="关闭">×</button>
-        <div class="support-title">支持作者 · 获取完整经验库</div>
-        <div class="support-body">
-          <p>可以联系作者本人 QQ：<b>564020069</b>，也就是群管理员<b>"远程部署-咨询请付费"</b>。</p>
-          <p>赞助 <b class="support-price">66 元</b> 后即可获得作者本人完整经验库：里面有作者从 2000 条经验卡中严选出来的 <b>300 张经验卡</b>（每个市场周期盈利和亏损各 30 张，覆盖了行情的各种情况）。</p>
-          <p>经过多次对照实验后发现，在相同行情下，使用了完整经验库的比没使用经验库的<b>胜率高 11%</b>，且<b>盈亏比更高</b>。</p>
-          <p>实测：自己想跑收集到这么多经验卡的话，Token费用远远不止66元。。。</p>
-        </div>
-      </div>`;
-    document.body.appendChild(mask);
-    const close = () => mask.remove();
-    mask.addEventListener("click", e => { if (e.target === mask) close(); });
-    mask.querySelector(".support-close").onclick = close;
+  // ---- 实盘战绩（只算本程序开的单，按 magic 识别）----
+  function statsHtml(st, days) {
+    const head = `<div class="card-h"><span class="card-t">STATS · 实盘战绩</span>`
+      + `<span class="muted small">近 ${days} 天 · 仅本程序的单</span></div>`;
+    if (!st || st.ok === false) {
+      return `<div class="card trade-card">${head}<div class="set-hint">`
+        + `${esc((st && st.error) || "暂时读不到成交记录（终端未连接或没有成交）")}</div></div>`;
+    }
+    const pct = (Number(st.win_rate || 0) * 100).toFixed(1);
+    const payoff = st.payoff == null ? "—" : Number(st.payoff).toFixed(2);
+    const pf = st.profit_factor == null ? "—" : Number(st.profit_factor).toFixed(2);
+    const cls = v => (Number(v) >= 0 ? "c-tp" : "c-sl");
+    const rows = (st.by_interval || []).map(x => `<tr><td>${esc(x.name)}</td><td>${x.trades}</td>`
+      + `<td>${(Number(x.win_rate || 0) * 100).toFixed(1)}%</td>`
+      + `<td class="${cls(x.net)}">${money(x.net)}</td></tr>`).join("");
+    return `<div class="card trade-card">${head}
+      <div class="kv">
+        <div><span>笔数</span><b>${st.trades}</b></div>
+        <div><span>胜率</span><b>${pct}%</b></div>
+        <div><span>盈亏比</span><b>${payoff}</b></div>
+        <div><span>盈利因子</span><b>${pf}</b></div>
+      </div>
+      <div class="kv">
+        <div><span>净盈亏</span><b class="${cls(st.net)}">${money(st.net)}</b></div>
+        <div><span>平均盈利</span><b>${money(st.avg_win)}</b></div>
+        <div><span>平均亏损</span><b>${money(st.avg_loss)}</b></div>
+        <div><span>最好 / 最差</span><b class="small">${money(st.best)} / ${money(st.worst)}</b></div>
+      </div>
+      ${rows ? `<table class="stats-table"><thead><tr><th>周期</th><th>笔数</th><th>胜率</th><th>净盈亏</th></tr></thead><tbody>${rows}</tbody></table>` : ""}
+      <div class="set-hint">按 magic 区间识别本程序的单，手工单和其它 EA 不计入。盈亏为券商口径（含手续费与隔夜利息）。</div>
+    </div>`;
+  }
+
+  async function loadStats(days = 90) {
+    try {
+      const res = await fetch(`/api/trade-stats?days=${encodeURIComponent(days)}`, { cache: "no-store" });
+      return await res.json();
+    } catch {
+      return null;
+    }
   }
 
   async function loadSettings(config) {
@@ -1134,6 +1463,30 @@
     const cfg = config || await readView('/api/config');
     if (view !== current || !cfg || !matchesView(cfg)) return;
     CFG = cfg;
+    const statsDays = 90;
+    const [acct, stats] = await Promise.all([loadAccounts(), loadStats(statsDays)]);
+    if (view !== current) return;      // 等账户期间切了市场，本轮作废
+    const acctRows = Array.isArray(acct.accounts) ? acct.accounts : [];
+    const acctActive = acct.active || {};
+    const trade = acct.trading || {};
+    const tradeOn = !!trade.enabled;
+    const riskPct = trade.risk_pct == null ? 1 : Number(trade.risk_pct);
+    // 最小手/步长直接来自 MT5 合约规格（读不到就不显示这一行）
+    const lotSpecHint = (trade.min_lot || trade.lot_step)
+      ? `<br><span class="mono">当前品种：最小手 ${trade.min_lot ?? "—"} · 步长 ${trade.lot_step ?? "—"}</span>（来自 MT5 合约规格）`
+      : "";
+    const marketOn = trade.market_on !== false;
+    const acctOptions = acctRows.length
+      ? acctRows.map(a => `<option value="${esc(a.key)}"${a.key === acctActive.key ? " selected" : ""}>`
+          + `${esc(a.key)} · ${esc(a.login ?? "—")} · ${esc(a.server || "未连接")}</option>`).join("")
+      : `<option value="">${esc(acct.error || "交易模块未就绪")}</option>`;
+    const acctHint = acct.ok === false
+      ? `<span style="color:var(--down)">${esc(acct.error || "交易模块未就绪")}</span>`
+      : acctActive.connected
+        ? `已连接 ${esc(acctActive.company || acctActive.server || "")} · 余额 ${money(acctActive.balance, acctActive.currency)}`
+          + ` · 净值 ${money(acctActive.equity)} · 可用 ${money(acctActive.margin_free)}`
+          + `${acctActive.leverage ? " · 杠杆 1:" + esc(acctActive.leverage) : ""}`
+        : `<span style="color:var(--down)">终端未连接：${esc(acctActive.error || "请确认 MT5 已登录")}</span>`;
     const isBinance = isBinanceSource(CFG.source);
     const isFutures = CFG.source === "binance";
     const isMT5 = CFG.source === "mt5";
@@ -1153,6 +1506,36 @@
     const symbolOptions = CFG.presets.map(x => `<option value="${esc(x)}"></option>`).join("");
     $("tab-settings").innerHTML = `
       ${activeId ? `<div class="set-hint">当前市场：${esc(sourceNames[CFG.source] || CFG.source)} · ${esc(CFG.symbol)} · ${esc(CFG.interval)}。品种和周期设置只修改此市场。</div>` : ''}
+      <div class="card trade-card"><div class="card-h"><span class="card-t">TRADE · 实盘下单</span>
+        <span class="badge ${tradeOn ? "b-sell" : "b-hold"}" id="tradeState">${tradeOn ? "已开启" : "已关闭"}</span></div>
+        <div class="set-row"><label for="setAccount">交易账户</label>
+          <select class="sel source-control" id="setAccount" ${acctRows.length ? "" : "disabled"}>${acctOptions}</select></div>
+        <div class="set-hint" id="acctHint">${acctHint}</div>
+        <div class="settings-item">
+          <div class="set-row"><label for="setTrade">全局实盘下单</label>
+            <label class="switch"><input type="checkbox" id="setTrade" aria-label="全局实盘下单" ${tradeOn ? "checked" : ""}><span class="slider"></span></label></div>
+          <div class="set-hint">默认打开。关闭后所有市场都只做模拟，不再向 MT5 发送任何订单、挂单或平仓指令。</div>
+        </div>
+        <div class="settings-item">
+          <div class="set-row"><label for="setRisk">每笔风险</label>
+            <div class="risk-ctl">
+              <button type="button" class="risk-step" data-risk="-0.5" aria-label="减少风险百分比">−</button>
+              <input class="txt risk-in" id="setRisk" type="number" min="0.1" max="10" step="0.1"
+                     inputmode="decimal" value="${riskPct.toFixed(1)}" aria-label="每笔下注风险百分比">
+              <button type="button" class="risk-step" data-risk="0.5" aria-label="增加风险百分比">+</button>
+              <span class="risk-unit">%</span>
+            </div></div>
+          <div class="set-hint">按账户余额的百分比折算手数，范围 0.1–10。算出的手数按券商步长向下取整，低于券商最小手时按最小手下单。
+            ${lotSpecHint}</div>
+        </div>
+        <div class="settings-item">
+          <div class="set-row"><label for="setMarketTrade">当前市场实盘下单</label>
+            <label class="switch"><input type="checkbox" id="setMarketTrade" aria-label="当前市场实盘下单" ${marketOn ? "checked" : ""}><span class="slider"></span></label></div>
+          <div class="set-hint">只对当前市场生效：关掉后这个市场继续模拟但不碰真实账户，其它市场不受影响。只有数据源是 MT5 的市场才会真实下单。</div>
+        </div>
+        <div class="set-hint settings-footer">风险自担：真实订单会直接发到上方的交易账户，模拟状态和券商对账有不同的地方以券商为准。</div></div>
+      ${statsHtml(stats, statsDays)}
+
       <div class="card"><div class="card-h"><span class="card-t">ASSIST · AI 辅助数据</span>
         <span class="muted small">仅币安可用</span></div>
         <div class="settings-item">
@@ -1189,7 +1572,6 @@
       <div class="card experience-cards"><div class="card-h"><span class="card-t">CARDS · 经验卡库</span>
         <button type="button" class="icon-btn" id="refreshCards">刷新</button></div>
         <div id="cardsSummary" class="cards-summary" role="status">正在读取经验卡…</div>
-        <button type="button" class="support-btn" id="supportAuthor">支持作者 · 获取完整经验库</button>
       </div>
 
       <div class="card"><div class="card-h"><span class="card-t">MODEL · 模型</span>
@@ -1202,7 +1584,6 @@
           <input class="txt w" id="setKey" type="password" autocomplete="off"
                  placeholder="${CFG.model && CFG.model.has_key ? esc(CFG.model.key_mask) + "（留空=不改）" : "填入你的 Key"}"></div>
         <div class="set-row settings-actions" style="flex-wrap:wrap;gap:8px">
-          <button type="button" class="icon-btn" id="openTokenGuide" aria-haspopup="dialog">获取无限分析白嫖Token功能</button>
           <span class="muted small" id="modelMsg" role="status" style="margin-left:auto"></span>
           <button class="icon-btn" id="saveModel">
             <svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg>保存模型</button></div>
@@ -1302,6 +1683,65 @@
       return applyMarket({ symbol, analyze_now: true });
     };
     $("setTf").onchange = () => applyMarket({ interval: $("setTf").value });
+
+  /* ---- 实盘下单：账户切换 / 全局开关 / 风险 / 本市场开关 ---- */
+    const syncTradeBadge = () => {
+      const el = $("tradeState"), input = $("setTrade");
+      if (!el || !input) return;
+      el.textContent = input.checked ? "已开启" : "已关闭";
+      el.className = "badge " + (input.checked ? "b-sell" : "b-hold");
+    };
+    $("setAccount").onchange = async () => {
+      const select = $("setAccount"), key = select.value;
+      if (!key || select.dataset.busy === "1") return;
+      select.dataset.busy = "1"; select.disabled = true;
+      const previous = (ACCOUNTS && ACCOUNTS.active && ACCOUNTS.active.key) || "";
+      try {
+        const res = await fetch("/api/accounts/select", { method: "POST",
+          headers: { "content-type": "application/json" }, body: JSON.stringify({ key }) });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          toast(data.error || "切换交易账户失败");
+          select.value = previous;
+          return;
+        }
+        ACCOUNTS = null; acctSig = "";
+        toast(`已切换到交易账户 ${(data.account && data.account.login) || key}`);
+        resetView(activeId);     // 不同账户品种目录不同：config/state/行情整体重拉
+      } catch {
+        toast("切换交易账户失败，请检查服务连接");
+        select.value = previous;
+      } finally {
+        select.dataset.busy = "";
+        if (select.isConnected) select.disabled = false;
+      }
+    };
+    $("setTrade").onchange = async () => {
+      const input = $("setTrade");
+      const data = await postTrade({ enabled: input.checked });
+      if (!data) { input.checked = !input.checked; return; }
+      input.checked = !!data.enabled;
+      syncTradeBadge();
+    };
+    const applyRisk = async value => {
+      const data = await postTrade({ risk_pct: value });
+      if (data && $("setRisk")) $("setRisk").value = Number(data.risk_pct).toFixed(1);
+      return data;
+    };
+    $("setRisk").onchange = () => applyRisk($("setRisk").value);
+    $("setRisk").onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); $("setRisk").blur(); } };
+    $("tab-settings").querySelectorAll(".risk-step").forEach(btn => btn.onclick = () => {
+      const step = parseFloat(btn.dataset.risk) || 0;
+      const next = Math.min(10, Math.max(0.1, (Number($("setRisk").value) || 1) + step));
+      $("setRisk").value = next.toFixed(1);
+      applyRisk(next);
+    });
+    $("setMarketTrade").onchange = async () => {
+      const input = $("setMarketTrade");
+      const data = await postTrade({ market_on: input.checked });
+      if (!data) { input.checked = !input.checked; return; }
+      input.checked = data.market_on !== false;
+    };
     $("tab-settings").querySelectorAll(".stepper button").forEach(b => b.onclick = async () => {
       const f = b.dataset.f, d = parseFloat(b.dataset.d);
       const cur = Number(CFG[f]) + d;
@@ -1344,7 +1784,6 @@
     $("setVP").onchange = () => {
       showVP = $("setVP").checked; localStorage.setItem(displayKey("showVP"), showVP ? "1" : "0"); applyHeatToggle();
     };
-    $("openTokenGuide").onclick = () => $("tokenGuideDialog").showModal();
     $("saveModel").onclick = async () => {
       const msg = $("modelMsg"); msg.textContent = "保存中…";
       const r = await postCfg({ model: {
@@ -1463,7 +1902,32 @@
   // 顶栏下拉与设置页同步
   async function reloadIfSettings() { if ($("tab-settings").classList.contains("active")) loadSettings(); }
   $("sideBtn").onclick = () => $("main").classList.toggle("no-side");
-  $("h1Btn").onclick = () => $("h1Panel").classList.toggle("folded");
+  // 副图（成交量 / 大周期）默认折叠，用户展开后记住选择
+  const H1_FOLD_KEY = "subFolded";
+  if (localStorage.getItem(H1_FOLD_KEY) === "0") $("h1Panel").classList.remove("folded");
+  /* ---- 立即分析：等同这根 K 线刚收盘，走同一条决策流程（顶层绑定，刷新即可用）---- */
+  const analyzeBtnEl = $("analyzeBtn");
+  if (analyzeBtnEl) analyzeBtnEl.onclick = async () => {
+    const btn = analyzeBtnEl;
+    if (btn.disabled) return;
+    const label = btn.innerHTML;
+    btn.disabled = true;
+    btn.textContent = "分析中…";
+    try {
+      const res = await fetch("/api/analyze", { method: "POST", headers: marketHeaders() });
+      const data = await res.json();
+      toast((data && (data.ok ? data.message : data.error)) || "触发分析失败");
+    } catch {
+      toast("触发分析失败，请检查服务连接");
+    } finally {
+      setTimeout(() => { btn.innerHTML = label; btn.disabled = false; }, 1200);
+    }
+  };
+
+  $("h1Btn").onclick = () => {
+    const folded = $("h1Panel").classList.toggle("folded");
+    localStorage.setItem(H1_FOLD_KEY, folded ? "1" : "0");
+  };
   $("fitBtn").onclick = () => m15.timeScale().scrollToRealTime();
   $("aiPill").onclick = async () => {
     if (!S || mutating) return;

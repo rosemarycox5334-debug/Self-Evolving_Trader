@@ -1,53 +1,117 @@
-"""只读 MT5 终端行情；不连接交易接口，不要求币安模式安装 MT5。"""
+"""只读 MT5 终端行情；不连接交易接口，不要求币安模式安装 MT5。
+
+终端会话统一由 mt5_trade.terminal() 管理（进程级单会话），这里只保留品种目录缓存；
+账户切换时通过 on_account_change 回调清空缓存。
+"""
 from __future__ import annotations
 
 import re
 import threading
 import time
 import pandas as pd
-from sim.config import TF_SECONDS
+
+try:
+    from . import mt5_trade as TRADE
+except ImportError:  # 兼容把 web 目录直接加进 sys.path 的脚本
+    import mt5_trade as TRADE
 
 _terminal_lock = threading.Lock()
 
 PRESETS = ["XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "XAGUSD"]
 _TIMEFRAMES = {"1m": "M1", "5m": "M5", "15m": "M15", "30m": "M30",
                "1h": "H1", "2h": "H2", "4h": "H4", "1d": "D1"}
+_TF_SEC = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800,
+           "1h": 3600, "2h": 7200, "4h": 14400, "1d": 86400}
+_MAX_OFFSET = 14 * 3600   # 超过这个范围的"时差"只可能是数据过期，不做平移
 _COLUMNS = ["time", "open", "high", "low", "close", "tick_volume"]
-_mt5 = None
 _names = ()  # 仅行情线程读取终端；页面轮询使用最近一次成功读取的目录。
-_server_offset: int | None = None
+_skew = [0.0]  # 服务器时间（当 epoch）- 本机时间，行情线程每轮刷新；服务器时钟对所有品种一致。
+_skew_obs = {}  # 品种 -> [(本机时刻, 该品种反推出的时差)]。多路行情各跑各的，不能互相覆盖。
+_SKEW_TTL = 120.0           # 只采信最近这段时间的观测：跨夏令时/换账户后能及时跟上
+_PRESET_TTL = 30.0          # 品种清单缓存时间：终端目录变动不频繁，别每次都打终端
+_preset_cache = {"t": 0.0, "names": ()}
+_server_offset: int | None = None   # 经纪商服务器时间 - UTC（秒）；None = 尚未校准
 _last_tick_times: dict[str, int] = {}
 
 
+def _clear_names(*_args):
+    """账户切换后品种目录会变，清空缓存等下次行情线程重读。"""
+    global _names
+    _names = ()
+    _preset_cache["names"] = ()
+    _skew_obs.clear()
+    _last_tick_times.clear()
+
+
+TRADE.on_account_change(_clear_names)
+
+
+def _bar_offset(forming_time, tf_sec):
+    """用未收盘 K 线的开线时间反推时差（读不到报价时的兜底）。
+
+    MT5 把服务器时间直接当成 Unix 时间戳返回，本机时钟是另一个时区；
+    所以倒计时、以及"这根 K 线还有多久收盘"要用服务器时钟来算。
+    (本机时间 - 开线时间) = 这根已走过的时长 - 时差，向下取整到周期即得 -时差。
+    只在周期不超过 15 分钟时结果唯一：周期更大时会把时差凑成周期的整数倍。
+    """
+    offset = -int((time.time() - forming_time) // tf_sec) * tf_sec
+    return offset if abs(offset) <= _MAX_OFFSET else 0
+
+
 def _update_clock_offset(mt5, symbol: str, forming: dict, tf_sec: int) -> None:
-    """根据 MT5 实时 tick 校准经纪商服务器时间与 UTC 的偏移（秒），避免倒计时多出 2~3 小时。"""
+    """校准经纪商服务器时间相对 UTC 的偏移（秒）。
+
+    服务器时钟对所有品种一致，但多路监控会同时读到休市品种：它们的报价/K 线停在
+    收盘时刻，反推出来的时差偏小；正在交易的品种反推出来才是真值。所以每个品种
+    各记一份近期观测，取其中最大的作为时差，休市品种就带不偏。报价时间就是服务器
+    "现在"（略有延迟），四舍五入到整分钟即得券商的整分钟时区偏移。
+    """
     global _server_offset
     get_tick = getattr(mt5, "symbol_info_tick", None)
-    if get_tick is None:
-        return
-    try:
-        tick = get_tick(symbol)
-    except Exception:
-        return
-    tick_time = int(getattr(tick, "time", 0) or 0)
-    if tick_time <= 0:
-        return
+    tick_time = 0
+    if get_tick is not None:
+        try:
+            tick = get_tick(symbol)
+            tick_time = int(getattr(tick, "time", 0) or 0)
+        except Exception:
+            tick_time = 0
+    now = time.time()
     bar_time = int(forming["time"])
-    if not (bar_time <= tick_time <= bar_time + tf_sec):
+    if tick_time > 0:
+        if not (bar_time <= tick_time <= bar_time + tf_sec):
+            return
+        _last_tick_times[symbol] = tick_time
+        offset = round((tick_time - now) / 60.0) * 60.0
+    else:
+        if tf_sec > 900:
+            return
+        offset = float(_bar_offset(bar_time, tf_sec))
+        if offset == 0:
+            return
+    if abs(offset) > _MAX_OFFSET:
         return
-    raw_offset = tick_time - time.time()
-    if abs(raw_offset) > 14 * 3600:
-        return
-    prev = _last_tick_times.get(symbol)
-    _last_tick_times[symbol] = tick_time
-    if _server_offset is not None and (prev is None or tick_time <= prev):
-        return
-    # 经纪商服务器时区均为 30 分钟（通常整小时）整数倍，四舍五入可消除短暂 tick 延迟。
-    _server_offset = int(round(raw_offset / 1800) * 1800)
+    if _server_offset is None:      # 首次校准/重连后：丢掉旧观测，重新开始
+        _skew_obs.clear()
+    for name in list(_skew_obs):
+        kept = [(seen, value) for seen, value in _skew_obs[name] if now - seen <= _SKEW_TTL]
+        if kept:
+            _skew_obs[name] = kept
+        else:
+            del _skew_obs[name]
+    _skew_obs.setdefault(symbol, []).append((now, offset))
+    best = max(value for obs in _skew_obs.values() for _, value in obs)
+    _skew[0] = best
+    _server_offset = int(round(best))
 
 
 def server_now() -> float:
+    """页面/倒计时用的"服务器现在"：和 MT5 K 线时间戳同一个时钟。"""
     return time.time() + (_server_offset or 0)
+
+
+def clock_skew() -> float:
+    """服务器时间 - 本机时间（秒）。行情线程每轮刷新，其它线程直接读。"""
+    return _skew[0]
 
 
 def _candidates(symbol, names):
@@ -71,10 +135,39 @@ def cached_symbol(symbol):
 
 
 def presets():
+    """页面用的品种清单：**直接取 MT5 终端的品种目录**。
+
+    常用品种（PRESETS）排在最前面，其余按名字排序跟在后面。
+    终端读不到（未安装/未登录）时才退回内置的那几个。
+    """
+    now = time.time()
+    cached = _preset_cache["names"]
+    # 缓存里有兜底清单但行情线程已经读到完整目录时，立刻重建，不等 TTL
+    stale_fallback = cached and _names and len(cached) <= len(PRESETS) < len(_names)
+    if cached and not stale_fallback and now - _preset_cache["t"] < _PRESET_TTL:
+        return list(cached)
     names = _names
     if not names:
+        # 行情线程还没跑起来（或刚切完账户）：这里主动读一次，失败就用兜底清单
+        try:
+            with _terminal_lock:
+                _resolve(_terminal(), PRESETS[0])
+            names = _names
+        except Exception:
+            names = ()
+    if not names:
+        # 终端不可用：兜底清单也缓存住，避免每次打开设置页都卡在连接超时上
+        _preset_cache.update(t=now, names=tuple(PRESETS))
         return PRESETS.copy()
-    return [name for base in PRESETS for name in _candidates(base, names)] or PRESETS.copy()
+    ordered, seen = [], set()
+    for base in PRESETS:                      # 常用品种优先，且保留终端的完整名称（含后缀）
+        for name in _candidates(base, names):
+            if name not in seen:
+                seen.add(name)
+                ordered.append(name)
+    ordered.extend(name for name in sorted(names) if name not in seen)
+    _preset_cache.update(t=now, names=tuple(ordered))
+    return ordered
 
 
 def _resolve(mt5, symbol):
@@ -98,29 +191,12 @@ def resolve(symbol):
 
 
 def _terminal():
-    global _mt5, _names
-    if _mt5 is not None:
-        info = _mt5.terminal_info()
-        if info is not None and info.connected:
-            return _mt5
-        _mt5.shutdown()
-        _mt5 = None
-        _names = ()
-        _last_tick_times.clear()
-        global _server_offset
-        _server_offset = None
+    global _names
     try:
-        import MetaTrader5 as mt5
-    except ImportError as exc:
-        raise RuntimeError("无法加载 MetaTrader5 Python 包，请使用启动脚本安装与当前 Python 匹配的版本") from exc
-    if not mt5.initialize(timeout=3000):
-        raise RuntimeError(f"MT5 终端连接失败，请打开终端并登录：{mt5.last_error()}")
-    info = mt5.terminal_info()
-    if info is None or not info.connected:
-        mt5.shutdown()
-        raise RuntimeError("MT5 终端未连接经纪商，请检查登录和网络")
-    _mt5 = mt5
-    return mt5
+        return TRADE.terminal()
+    except RuntimeError:
+        _names = ()
+        raise
 
 
 def klines(symbol: str, interval: str, limit: int) -> tuple[pd.DataFrame, dict]:
@@ -139,6 +215,6 @@ def _klines(symbol, interval, limit):
     if rates is None or len(rates) < 2:
         raise RuntimeError(f"MT5 暂无足够行情：{symbol} {interval}（{mt5.last_error()}）")
     rows = [{"time": int(r["time"]), **{k: float(r[k]) for k in _COLUMNS[1:]}} for r in rates]
-    _update_clock_offset(mt5, symbol, rows[-1], TF_SECONDS[interval])
+    _update_clock_offset(mt5, symbol, rows[-1], _TF_SEC[interval])
     # MT5 按旧到新返回，位置 0 的最新一根只用于显示，不交给 AI。
     return pd.DataFrame(rows[:-1], columns=_COLUMNS), rows[-1]

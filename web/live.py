@@ -15,6 +15,7 @@ import os
 import threading
 import time
 import traceback
+import weakref
 from pathlib import Path
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -23,6 +24,7 @@ import pandas as pd
 from sim import config as C, data as D, cards as CARDS, labels as LAB
 from sim import llm as LLM
 from web import orderflow as OF
+from sim import engine as ENG
 from sim.engine import EpisodeRunner
 from sim.ai_decider import AIDecider
 from sim.chart_data import _chart_data
@@ -32,17 +34,18 @@ from . import heat as HEAT
 from . import mt5_feed as MT5
 from . import tradingview_feed as TV
 from . import live_checkpoint as checkpoint
+from .trading_bridge import TradingBridge
 
 ROOT = C.ROOT
-LIVE_EP_DIR = ROOT / "episodes_live"
-LIVE_CARDS_DIR = ROOT / "knowledge" / "cards_live"
+LIVE_EP_DIR = C.DATA_DIR / "episodes_live"
+LIVE_CARDS_DIR = C.DATA_DIR / "knowledge" / "cards_live"
 BOOT_M15 = 600
 BOOT_H1 = 300
 POLL_SEC = 1.5
 MAX_CATCHUP = 8          # 较长积压仅补算已有订单，不追发过期信号
 
 
-SETTINGS_FILE = Path(__file__).resolve().parent / ".live_settings.json"   # 设置页的值存盘（已 gitignore）
+SETTINGS_FILE = C.DATA_DIR / "web" / ".live_settings.json"   # 设置页的值存盘（已 gitignore）
 
 
 _FEISHU_URL = re.compile(r"https://open\.feishu\.cn/open-apis/bot/v2/hook/[A-Za-z0-9_-]{1,128}")
@@ -169,6 +172,51 @@ def _send_feishu_text(url: str, text: str) -> dict:
         return {"ok": False, "error": "未能发送到飞书，请检查网络和 Webhook URL"}
 
 
+_TRADE_ENGINES = weakref.WeakSet()   # 所有活的引擎：切换账户/删除市场前统一收尾
+
+
+def flush_all_trades(why: str = "账户切换") -> int:
+    """把所有引擎在券商侧的挂单/持仓收掉。切换账户、删市场前必须先调。
+
+    MT5 是进程级单会话，切走以后旧账户上的单据就再也管不到了，
+    所以必须在切换**之前**平掉，否则会留下一堆没人管的真实持仓。
+    """
+    done = 0
+    for engine in list(_TRADE_ENGINES):
+        bridge = _bridge_of(engine)
+        if bridge is not None:
+            bridge.flush(why)
+            done += 1
+    return done
+
+
+def _bridge_of(engine):
+    """取交易桥接；测试里的假引擎（SimpleNamespace/__new__）没有就返回 None。"""
+    try:
+        return getattr(engine, "bridge", None)
+    except Exception:
+        return None
+
+
+def _bridge_sync(engine) -> None:
+    bridge = _bridge_of(engine)
+    if bridge is not None:
+        bridge.sync()
+
+
+def _bridge_reset(engine, *, cancel: bool) -> None:
+    bridge = _bridge_of(engine)
+    if bridge is not None:
+        bridge.reset(cancel=cancel)
+
+
+def _bridge_view(engine) -> dict:
+    bridge = _bridge_of(engine)
+    if bridge is None:
+        return {"enabled": False, "order": None, "position": None, "note": {}}
+    return {**bridge.snapshot(), "note": bridge.state_note()}
+
+
 def load_settings(path: Path | None = SETTINGS_FILE) -> dict:
     try:
         d = json.loads(path.read_text(encoding="utf-8")) if path else {}
@@ -220,8 +268,8 @@ def saved_market(path: Path | None = SETTINGS_FILE) -> tuple[str, str, str]:
 
 
 class LiveEngine:
-    # 周期标签和高周期行情提供器仍由 sim 进程共享，锁顺序：context → market → lock。
-    _context_lock = threading.RLock()
+    # 周期标签和高周期行情提供器已改成线程内独立（见 sim/config.py、sim/data.py），
+    # 所以每个引擎各用一把上下文锁：只与自己线程池内的切换互斥，市场之间并行跑 AI。
 
     def __init__(self, symbol: str | None = None, interval: str = "15m",
                  settings_path: Path | None = SETTINGS_FILE, heat_cache: Path | None = HEAT.CACHE_FILE,
@@ -239,6 +287,7 @@ class LiveEngine:
         self.symbol = symbol if symbol is not None else _presets(source)[0]
         self.source = source
         self._market_lock = threading.Lock()  # 切源与 AI 推进互斥；不会在持锁时等待行情
+        self._context_lock = threading.RLock()  # 只保护本引擎的线程上下文
         self.interval = interval
         self.high_interval = C.TF_PAIR[interval] if instance_id else C.set_timeframe(interval)
         self.tf_sec = C.TF_SECONDS[interval]
@@ -260,7 +309,9 @@ class LiveEngine:
         self.orderflow_on = True                # 默认开启订单流/期权辅助
         self.heat_ai_on = True                  # 默认开启热力图/成交量辅助
         self.feishu_webhook_url = ""
+        self.trade_market_on = True             # 该市场是否真实下单（全局开关另有一层）
         self._restore_settings()                # 读回上次设置页存的值（没有就用默认）
+        self._bridge = TradingBridge(self)      # 模拟状态 → MT5 真实订单
         prefix = f'.heat_{instance_id}' if instance_id else '.heat'
         if instance_id and heat_cache:
             heat_cache = heat_cache.with_name(f'{prefix}_cache.jsonl')
@@ -279,6 +330,8 @@ class LiveEngine:
         self._decision_requested = False
         self._order_window = None
         self._intrabar_fill = None
+        self._passive_now = False                # 正在补抓历史 K 线：禁止据此发真实订单
+        self._epoch_shift = 0.0                  # 行情时钟与本机时钟的差（MT5=服务器时间）
         self._last_action_time = None
         self._checkpoint_path = LIVE_EP_DIR / '.active.json.gz' if settings_path == SETTINGS_FILE else (
             settings_path.with_suffix('.active.json.gz') if settings_path else None)
@@ -293,6 +346,39 @@ class LiveEngine:
         LIVE_CARDS_DIR.mkdir(parents=True, exist_ok=True)
         self._load_history()
         self._load_pending()      # 恢复上次没补完标签的局（重启不丢，B 修复）
+        _TRADE_ENGINES.add(self)  # 切换账户/删市场前要能给这个引擎收尾
+        try:
+            from . import mt5_trade as _trade
+            # 任何路径切账户（含非 API 调用）都先收掉真实单据，MT5 单会话切走就管不到了
+            _trade.on_before_account_change(lambda key=None: flush_all_trades("切换账户"))
+        except Exception:
+            pass
+        # 交易账户被切走后，品种目录和持仓全变了：停掉旧市场、强制重新 bootstrap。
+        try:
+            from . import mt5_trade as _trade
+            _trade.on_account_change(self._on_account_changed)
+        except Exception:         # 交易模块缺失时行情照常跑
+            pass
+
+    def _on_account_changed(self, account=None):
+        # 这个回调是在 mt5_trade 持锁切换账户时触发的，里面**不能**再拿本引擎的锁，
+        # 否则 /api/state 那条线程（持 e.lock 等 mt5_trade 锁）会和它互锁死。
+        # 只置标志，真正的清理放到行情线程里做。
+        self._account_changed = True
+
+    def _apply_account_change(self):
+        if not getattr(self, "_account_changed", False):
+            return
+        self._account_changed = False
+        # 换账户后旧账户的 ticket 在新账户里没有意义，不能再拿去撤单（可能撞上别人的单号）。
+        # 旧账户的挂单/持仓已在切换前由 flush_all_trades 收尾。
+        _bridge_reset(self, cancel=False)
+        with self.lock:
+            self.m15 = self.h1 = self.forming = self.forming_h1 = self.price = None
+            self.ai = None
+            self.runner = None
+            self.queue.clear()
+            self.error = "交易账户已切换，正在重新连接行情…"
 
     # ---------------- 启动 ----------------
     def import_single_checkpoint(self):
@@ -308,8 +394,20 @@ class LiveEngine:
             self._load_pending()
 
     def _activate_context(self):
+        # 只影响当前线程：多市场并行时各线程各用各的周期与 H1 钩子
         self.high_interval = C.set_timeframe(self.interval)
-        D.H1_PROVIDER = self._h1_provider
+        D.set_h1_provider(self._h1_provider)
+        # 记录进步骤里的"现在几点"必须和 K 线同一个时基：MT5 的 bar 时间是服务器时间，
+        # 直接用本机 epoch 会让时间线里"成交 @09:04"和"挂单 @11:00"对不上。
+        try:
+            self._epoch_shift = float(MT5.clock_skew()) if self.source == "mt5" else 0.0
+        except Exception:
+            self._epoch_shift = 0.0
+        ENG.set_epoch_shift(self._epoch_shift)
+
+    def _now(self) -> int:
+        """页面上要显示的"现在几点"：和 K 线同一时基（MT5 用服务器时间）。"""
+        return int(time.time() + getattr(self, "_epoch_shift", 0.0))
 
     def start(self):
         with self.lock:
@@ -345,6 +443,15 @@ class LiveEngine:
     @property
     def _feed(self):
         return _FEEDS[self.source]
+
+    @property
+    def bridge(self) -> "TradingBridge":
+        """交易桥接按需创建：测试里用 __new__ 造出来的引擎没有 __init__，也不能因此炸掉。"""
+        b = self.__dict__.get("_bridge")
+        if b is None:
+            b = TradingBridge(self)
+            self.__dict__["_bridge"] = b
+        return b
 
     @property
     def heat(self):
@@ -414,7 +521,7 @@ class LiveEngine:
         with self.stream_cond:
             self.stream_seq += 1
             self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "",
-                               "t": int(time.time()), "phase": phase, "done": False}
+                               "t": self._now(), "phase": phase, "done": False}
             self.ai_busy = True
             self.ai_task = {"plan": "开局判周期", "manual": "手动模拟决策"}.get(phase, "逐根决策")
             self.stream_cond.notify_all()
@@ -447,7 +554,7 @@ class LiveEngine:
         """已持 stream_cond 时开段。"""
         self.stream_seq += 1
         self.stream_cur = {"id": self.stream_seq, "reasoning": "", "content": "",
-                           "t": int(time.time()), "phase": phase, "done": False}
+                           "t": self._now(), "phase": phase, "done": False}
         self.ai_busy = True
         self.ai_task = {"plan": "开局判周期", "manual": "手动模拟决策"}.get(phase, "逐根决策")
         self.stream_cond.notify_all()
@@ -647,6 +754,10 @@ class LiveEngine:
         while not self._stop_event.is_set():
             self._poll_wakeup.clear()
             try:
+                # 周期/H1 钩子是线程内独立的：行情线程每轮先给自己的线程上下文打上标记，
+                # 否则 _check_labels 这类在行情线程里跑的逻辑会用到别的市场的周期。
+                self._activate_context()
+                self._apply_account_change()
                 self._apply_switch()
                 if self.m15 is None:
                     self._bootstrap()
@@ -704,6 +815,9 @@ class LiveEngine:
         if self.paused:
             self._decision_requested = False
             return 1
+        # 交易桥接只在 worker 线程跑：它会对 runner 状态做回灌（成交/券商平仓），
+        # 而 runner 不是线程安全的，放行情线程里会和这里并发改状态。
+        _bridge_sync(self)
         if self.runner is None or self.runner.done:
             if self.runner is not None and self.runner.done:
                 self._finalize(self.runner)
@@ -738,8 +852,12 @@ class LiveEngine:
             else:
                 execution_bar = self._observe_after_order(df.iloc[j]) if self._order_window else None
         passive = j <= getattr(self, '_offline_end', -1)
-        self.runner.feed(df, j, execution_bar=execution_bar, passive=passive,
-                         already_filled=already_filled)
+        self._passive_now = passive      # 断线补抓的历史 K 线只补模拟局，绝不据此发真实订单
+        try:
+            self.runner.feed(df, j, execution_bar=execution_bar, passive=passive,
+                             already_filled=already_filled)
+        finally:
+            self._passive_now = False
         with self.lock:
             self._order_window = None
             if getattr(self, '_intrabar_fill', None) is not None and self._intrabar_fill['time'] <= bar_t:
@@ -843,6 +961,8 @@ class LiveEngine:
             ) if m
         ]
         self._dispatch_feishu(msgs)
+        # 模拟局的状态变更就是下单指令：镜像到券商（幂等，开关没开时是空操作）
+        _bridge_sync(self)
 
     def _notify_order(self, previous_order):
         msg = self._build_order_msg(previous_order)
@@ -863,6 +983,31 @@ class LiveEngine:
         msg = self._build_exit_msg(previous_done, previous_half_closed, bar_close)
         if msg:
             self._dispatch_feishu([msg], name="feishu-exit-notify")
+
+    def request_analysis(self) -> dict:
+        """「立即分析」：把最近这根已收盘 K 线当成刚收盘，走一次和收盘完全一样的决策流程。
+
+        不绕过任何既有规则：暂停中、正在跳过、已有挂单/持仓、这根已经决策过，都会被挡下来
+        并给出明确原因，而不是静默无反应。
+        """
+        if self.m15 is None or self.forming is None:
+            return {"ok": False, "error": "行情还没准备好，请稍等"}
+        if self.paused:
+            return {"ok": False, "error": "AI 已暂停，先点顶栏的继续再分析"}
+        runner = self.runner
+        if runner is not None and not runner.done:
+            if runner.skip_left:
+                return {"ok": False, "error": f"本局正在跳过 {runner.skip_left} 根，暂不分析"}
+            if runner.phase != "waiting":
+                return {"ok": False, "error": "当前已有挂单或持仓，决策按每根收盘继续推进"}
+            with self.lock:
+                last = int(self.m15["time"].iloc[-1])
+            if self._last_action_time == last:
+                return {"ok": False, "error": "这根 K 线已经分析过了，等下一根收盘"}
+        with self.lock:
+            self._decision_requested = True
+        self._worker_wakeup.set()
+        return {"ok": True, "message": "已请求立即分析"}
 
     def _decide_latest_close(self, df):
         """仅绕过等区间，不绕过暂停、跳过或已处理的收盘线。"""
@@ -1040,6 +1185,11 @@ class LiveEngine:
         def scoped_cards(cycle, around_time=None, market_context=None):
             # 关闭订单流或外部行情缺失时也要按本路过滤带市场标签的卡片。
             context = dict(market_context or {}, source=self.source, symbol=self.symbol, interval=self.interval)
+            # 带上当前价位：经验卡若来自别的品种（价位尺度不同），提示里才能说清
+            try:
+                context.setdefault("price", float(df["close"].iloc[last_idx]))
+            except Exception:
+                pass
             return provider(cycle, around_time, context)
 
         self.ai = AIDecider(card_provider=scoped_cards,
@@ -1065,6 +1215,9 @@ class LiveEngine:
         if r is not None and r.ep is not None:
             if not r.done:
                 r._finish(why)
+            b = _bridge_of(self)
+            if b is not None:
+                b.flush(why)     # 作废/切换：券商侧的单和仓一起收掉
             self._save_active()
             self._finalize(r)
         elif r is not None:
@@ -1081,6 +1234,7 @@ class LiveEngine:
             return
         self.orderflow_on = bool(s.get("orderflow", self.orderflow_on))
         self.heat_ai_on = bool(s.get("heat_ai", self.heat_ai_on))
+        self.trade_market_on = bool(s.get("trade_market", self.trade_market_on))
         url = s.get("feishu_webhook_url")
         if isinstance(url, str) and _FEISHU_URL.fullmatch(url):
             self.feishu_webhook_url = url
@@ -1099,6 +1253,7 @@ class LiveEngine:
             return True
         data = {"symbol": self.symbol, "interval": self.interval, "source": self.source,
                 "orderflow": self.orderflow_on, "heat_ai": self.heat_ai_on,
+                "trade_market": self.trade_market_on,
                 "atr_mult": C.ATR_MULT, "min_tp1_atr": C.MIN_TP1_ATR,
                 "cards_per_side": C.CARDS_PER_SIDE, "feishu_webhook_url": self.feishu_webhook_url}
         try:
@@ -1124,6 +1279,7 @@ class LiveEngine:
             "cards_per_side": C.CARDS_PER_SIDE, "min_tp1_retry": C.MAX_TP1_RETRY,
             "orderflow": self.orderflow_on,
             "heat_ai": self.heat_ai_on,
+            "trade_market": self.trade_market_on,
             "feishu_configured": bool(self.feishu_webhook_url),
             "model": LLM.model_config(),
         }
@@ -1150,6 +1306,8 @@ class LiveEngine:
                 self.orderflow_on = bool(body["orderflow"]); changed.append("订单流辅助")
             if "heat_ai" in body:
                 self.heat_ai_on = bool(body["heat_ai"]); changed.append("热力图/成交量辅助")
+            if "trade_market" in body:
+                self.trade_market_on = bool(body["trade_market"]); changed.append("该市场下单")
         except (TypeError, ValueError) as e:
             return {"ok": False, "error": f"参数错误：{e}"}
         # 模型 base/model/key（key 留空=不改）
@@ -1263,12 +1421,10 @@ class LiveEngine:
                 self._order_window = None
                 self._intrabar_fill = None
                 self._abandon(f"切换到 {req['source']} {req['symbol']} {req['interval']}")
+                _bridge_reset(self, cancel=True)   # 换市场：撤掉旧市场的挂单，别留在券商那边
                 old_heat = self.heat
                 self.source, self.symbol, self.interval = req["source"], req["symbol"], req["interval"]
-                if has_context:
-                    self._activate_context()
-                else:
-                    self.high_interval = C.TF_PAIR[self.interval]
+                self._activate_context()
                 self.tf_sec = C.TF_SECONDS[self.interval]
                 self.m15 = self.h1 = self.forming = self.forming_h1 = self.price = None
                 self.ai = None
@@ -1294,6 +1450,9 @@ class LiveEngine:
             return
         with self.lock:
             df = self.m15
+        b = _bridge_of(self)
+        if b is not None:
+            b.flush("局结束")     # 局收尾：券商侧的挂单/持仓一并落定
         d = dataclasses.asdict(ep)
         d["symbol"] = self.symbol
         d["meta"] = {"model": "ai", "calls": self.ai.usage["calls"] if self.ai else 0,
@@ -1430,9 +1589,21 @@ class LiveEngine:
                     last_dec = next((s for s in reversed(h["steps"]) if s["kind"] == "decision"), None)
                     if last_dec:
                         break
+            # K 线时间戳是行情源自己的时钟（MT5 是服务器时间，币安是真实 UTC），
+            # 倒计时必须换算到同一个时钟上算，否则会整体差出时区。
             now = MT5.server_now() if self.source == "mt5" else time.time()
             countdown = int(self.forming["time"] + self.tf_sec - now) if self.forming else None
             pos_v, pend_v, tent = self._view_pos_pend(st)
+            # 页面上要能分辨"这是真单还是只在模拟局里"：用桥接记账（券商 ticket）来判断
+            bridge_view = _bridge_view(self)
+            live_pos = bridge_view.get("position") or {}
+            live_ord = bridge_view.get("order") or {}
+            if pos_v is not None:
+                pos_v = dict(pos_v, real=bool(live_pos), live_ticket=live_pos.get("ticket"),
+                             live_volume=live_pos.get("volume"),
+                             orphan=bool(live_pos.get("orphan")))
+            if pend_v is not None:
+                pend_v = dict(pend_v, real=bool(live_ord), live_ticket=live_ord.get("ticket"))
             ub, lb = (r.upper_band, r.lower_band) if r else (None, None)
             if plan is not None and ub is None and r.skip_left == 0 and self.m15 is not None:
                 half = C.ATR_MULT * float(self.m15["atr"].iloc[-1])   # 区间还没激活：用最新 ATR 预览
@@ -1454,8 +1625,12 @@ class LiveEngine:
                 "min_tp1_atr": C.MIN_TP1_ATR,
                 "countdown": max(0, min(self.tf_sec, countdown)) if countdown is not None else None,
                 "tf_sec": self.tf_sec,
+                # MT5 的 K 线时间戳就是服务器时间（当 UTC 编码），页面按 UTC 渲染才和 MT5 终端一致。
+                "time_utc": self.source == "mt5",
                 "error": '模拟局存档未成功，暂停推进并重试，请检查磁盘。' if self._save_failed else self.error,
                 "connectivity_failed": self.connectivity_failed,
+                "trade_market": self.trade_market_on,
+                "trade_live": bridge_view,
                 "ai": {"paused": self.paused, "busy": self.ai_busy, "task": self.ai_task,
                        "phase": r.phase if r else "planning",
                        "skip_left": r.skip_left if r else 0,
